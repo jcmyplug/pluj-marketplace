@@ -88,9 +88,25 @@ for (const { role, lang, viewport } of [
     await box.evaluate((el) => { el.scrollTop = el.scrollHeight; el.dispatchEvent(new Event("scroll")); });
     await expect(accept).toHaveAttribute("aria-disabled", "false");
     await accept.click();
+
+    /* Counsel (Dec 2026): Cancellations and refunds is in the box and has a
+       tick box of its own; without it nothing is sent. */
+    await expect(box).toContainText(lang === "es" ? "Si cancelas una reserva confirmada" : "If you cancel a confirmed booking");
+    await create.scrollIntoViewIfNeeded();
+    await create.click();
+    await expect(page.getByText(lang === "es" ? /Acepta la política de Cancelaciones y reembolsos/
+                                              : /Please accept the Cancellations and refunds policy/).first()).toBeVisible();
+    expect(calls.signup).toBe(0);
+    const cancelBox = page.locator("button[aria-disabled]").nth(1);
+    await expect(cancelBox).toContainText(lang === "es" ? "Acepto la política de Cancelaciones y reembolsos"
+                                                        : "I accept the Cancellations and refunds policy");
+    await cancelBox.scrollIntoViewIfNeeded();
+    await cancelBox.locator("> span").first().click();   /* the checkbox: the row also holds a link */
     await create.scrollIntoViewIfNeeded();
     await create.click();
     await expect.poll(() => calls.signup).toBe(1);
+    const signupCall = calls.auth.find((c) => c.path.startsWith("/signup"));
+    expect(signupCall.body.data.cancellations_accepted).toBe(true);
     /* With Turnstile on, the sign-up carries the human-check token. */
     if (await page.evaluate(() => (window.__tsRendered || 0) > 0)) {
       const sent = calls.auth.find((c) => c.path.startsWith("/signup"));
@@ -203,6 +219,8 @@ test("sign-up with a breached password: the form says why, plainly", async ({ pa
   /* Tap the checkbox itself: on a narrow iPhone screen the middle of the row is
      the "Terms of Service" link, which opens the terms instead. */
   await accept.locator("> span").first().click();
+  /* Its own box for Cancellations and refunds (counsel, Dec 2026). */
+  await page.locator("button[aria-disabled]").nth(1).locator("> span").first().click();
   const resp = page.locator("button", { hasText: /check vendors/i }).first();
   if (await resp.count()) { await resp.scrollIntoViewIfNeeded(); await resp.click(); }
   await page.waitForTimeout(400);   /* the fake Turnstile hands over its token */

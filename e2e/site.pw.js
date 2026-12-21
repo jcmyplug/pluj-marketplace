@@ -13,7 +13,7 @@ test.describe("footer", () => {
     await mockBackend(page);
     await page.goto("/");
     const footer = page.locator("footer");
-    await expect(footer).toContainText("Real pros. Personally vetted. #weknowaguy");
+    await expect(footer).toContainText("Real pros. Reviewed by PLUJ. #weknowaguy");
     await expect(footer).toContainText("Follow us on Instagram");
     await expect(footer.getByRole("link", { name: "@pluj.us" }))
       .toHaveAttribute("href", "https://www.instagram.com/pluj.us/");
@@ -27,7 +27,7 @@ test.describe("footer", () => {
     await mockBackend(page);
     await page.goto("/");
     const footer = page.locator("footer");
-    await expect(footer).toContainText("Profesionales reales. Revisados personalmente.");
+    await expect(footer).toContainText("Profesionales reales. Revisados por PLUJ.");
     await expect(footer).toContainText("Síguenos en Instagram");
     await expect(footer.getByRole("link", { name: "@pluj.us" })).toBeVisible();
   });

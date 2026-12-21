@@ -150,9 +150,11 @@ night by `sql/tests/selftest.sql`.
 18. **An unanswered request does not stay open forever.** At 80% of the host's
     chosen window both sides are warned; at 100% it closes. Anything still
     pending 24 hours before the event is cancelled automatically.
-19. **If a vendor cancels a confirmed booking, PLUJ sends the host approved
-    replacements within one business day.** Every admin is notified with the
-    deadline. *(The PLUJ promise, in the Terms.)*
+19. **If a vendor cancels a confirmed booking, PLUJ works to send the host a
+    list of other approved vendors, at no extra cost.** Every admin is notified
+    with an internal target date (not a promise to the host). *(PLUJ's
+    commitments to hosts, in the Terms; reworded on counsel's advice, Dec 2026,
+    so it does not read as a guarantee or insurance.)*
 20. **Build my event** covers Wedding Events (bridal showers, engagement
     parties, rehearsal dinners — everything around a wedding except the wedding
     itself), alongside the other occasions. Each step opens at its top; the
@@ -283,3 +285,30 @@ and triggers. A rule enforced only in JavaScript is a suggestion.
 Update this file when a rule changes — not when the code changes. If you find
 the code doing something this document does not describe, one of the two is
 wrong, and it is worth knowing which before you "fix" it.
+
+### Terms and legal records (counsel's review, 20 Dec 2026)
+
+- **Terms version 2026-12-20.** Anyone signed in on an older version sees only
+  the new terms, a "What changed" list and two boxes (all four documents;
+  Cancellations and refunds on its own) until they accept, or log out.
+  `accept_current_terms()` records it; a user cannot set any other version. **[DB]**
+- **Sign-up**: all four documents in the scroll box, a separate tick box for
+  Cancellations and refunds (`profiles.cancellations_accepted_at`, required by
+  `handle_new_user`). **[DB]**
+- **PDFs**: every legal page and the sign-up box offer the documents as a PDF,
+  in English and Spanish, built in the browser from the live text
+  (`src/legalPdf.js`).
+- **Conspicuous sections** (bold, boxed, heading in capitals): risks, release,
+  no warranty, liability limit, both indemnities, host due diligence
+  (`LEGAL_CONSPICUOUS`).
+- **Refunds when a host cancels a paid booking**: 100% more than 7 days
+  before, 70% more than 5 and up to 7, 50% more than 3 and up to 5, 25% from 48
+  hours up to 3 days. No late-cancellation fee. **[DB]**
+- **Badges expire**: license, DSHS and TABC checks record a "valid until" date;
+  the badge, and the blue Verified mark, come off on that date. **[DB]**
+- **Texas sales tax**: vendors declare whether their sales are taxable, their
+  permit number and their last 2 years of filings before their profile shows;
+  staff can mark it checked. **[DB]**
+- **Records kept after deletion** (`legal_records`): transaction records 4
+  years after the transaction, terms acceptance 4 years after the account is
+  deleted, then removed by the nightly clean-up. **[DB]**

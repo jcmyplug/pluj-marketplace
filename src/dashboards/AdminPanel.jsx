@@ -207,10 +207,22 @@ function VendorReview({ vendorId, onDecided }) {
      a DSHS food permit or a TABC permit with the insurer or the state, then
      marks it here. Hosts see a badge, never the numbers. The database lets
      only an admin set these, and clears one if the vendor changes it. */
+  /* Counsel (Dec 2026): a badge must come off when what it shows lapses. A
+     license or permit check therefore records a "valid until" date (the
+     expiry the issuing office shows, or the date to check it again), and the
+     public view hides the badge after it; insurance already uses the
+     certificate's expiry date. */
+  const VALID_FIELD = { license_checked_at: "license_valid_until", dshs_checked_at: "dshs_valid_until", tabc_checked_at: "tabc_valid_until" };
+  const [validUntil, setValidUntil] = useState({});
   async function markCheck(field, on) {
+    const vf = VALID_FIELD[field];
+    const until = vf ? String(validUntil[field] || "") : "";
+    if (on && vf && !/^\d{4}-\d{2}-\d{2}$/.test(until)) { setErr("Enter the date it's valid until before marking it checked."); return; }
+    if (on && vf && until < new Date().toISOString().slice(0, 10)) { setErr("That date has already passed, so no badge would show."); return; }
     setBusy(true); setErr("");
-    const { data, error } = await sb.from("vendor_profiles").eq("id", vendorId)
-      .update({ [field]: on ? new Date().toISOString() : null });
+    const patch = { [field]: on ? new Date().toISOString() : null };
+    if (vf) patch[vf] = on ? until : null;
+    const { data, error } = await sb.from("vendor_profiles").eq("id", vendorId).update(patch);
     setBusy(false);
     if (error || (Array.isArray(data) && data.length === 0)) { setErr((error && error.message) || "The check did not save."); return; }
     load();
@@ -251,6 +263,10 @@ function VendorReview({ vendorId, onDecided }) {
     [!!String(v.biz_website || "").trim(), "Website or social media given",  "No website or social media"],
     [legalComplete,                 "Legal information complete",
                                     "Legal information missing: profile stays hidden even if approved"],
+    [!!v.sales_tax_status && String(v.sales_tax_history || "").trim().length >= 10
+       && (v.sales_tax_status === "not_taxable" || !!String(v.sales_tax_permit || "").trim()),
+                                    "Sales tax details given",
+                                    "Sales tax details missing: profile stays hidden even if approved"],
     [listings.length > 0,           `${listings.length} listing${listings.length===1?"":"s"} added`, "No listings yet"],
     [photos.length > 0,             `${photos.length} photo${photos.length===1?"":"s"} uploaded`,     "No photos yet"],
   ];
@@ -271,7 +287,14 @@ function VendorReview({ vendorId, onDecided }) {
     ["EIN",               ein ? `••••${ein.slice(-4)}` : ""],
     ["Owners / managers", v.managing_members],
     ["Signed up",         fmtDate(p.created_at || v.created_at)],
-    ["Accepted terms",    fmtDate(p.terms_accepted_at)],
+    ["Accepted terms",    p.terms_accepted_at ? `${fmtDate(p.terms_accepted_at)}${p.terms_version ? ` (version ${p.terms_version})` : ""}` : ""],
+    ["Cancellations box", p.cancellations_accepted_at ? fmtDate(p.cancellations_accepted_at) : ""],
+    ["Sales tax",         v.sales_tax_status
+                            ? ({ taxable: "All sales taxable", partly: "Some sales taxable", not_taxable: "Not taxable" }[v.sales_tax_status] || v.sales_tax_status)
+                              + (v.sales_tax_permit ? ` · permit ${v.sales_tax_permit}` : "")
+                              + (v.sales_tax_declared_at ? ` · declared ${fmtDate(v.sales_tax_declared_at)}` : "")
+                            : ""],
+    ["Sales tax, past 2 years", v.sales_tax_history],
     ["Confirmed true",    p.responsibility_accepted_at
                             ? `${fmtDate(p.responsibility_accepted_at)} (information true, responsible for posts)` : ""],
     ["Sign-up location",  p.geo_signal && p.geo_signal.tz_city ? p.geo_signal.tz_city : ""],
@@ -330,9 +353,12 @@ function VendorReview({ vendorId, onDecided }) {
 
       <H>Badge checks</H>
       <p style={{ margin:"0 0 4px", fontSize:11.5, color:C.midGray, lineHeight:1.5 }}>
-        A license (or DSHS / TABC permit) plus insurance, both checked, gives the vendor the blue ✓ Verified mark.
+        A license (or DSHS / TABC permit) plus insurance, both checked, gives the vendor the blue ✓ Verified mark, until the first of their dates runs out.
       </p>
       {[
+        ["sales_tax_checked_at", "Texas sales tax details",
+          v.sales_tax_status ? [v.sales_tax_permit ? `permit ${v.sales_tax_permit}` : "no permit", v.sales_tax_history].filter(Boolean).join(" · ") : "",
+          "Look the permit up in the Texas Comptroller's sales tax permit search and compare it with what they say they filed."],
         ["license_checked_at", "Business license / permit", v.biz_license || "",
           "Look the number up with the city, county or state office that issued it."],
         ["coi_checked_at",  "Certificate of insurance",
@@ -348,12 +374,23 @@ function VendorReview({ vendorId, onDecided }) {
           <div style={{ minWidth:0 }}>
             <p style={{ margin:0, fontSize:12.5, fontWeight:700, color:C.black }}>
               {label}{v[field] ? <span style={{ color:C.green }}>{"  ✓ checked " + fmtDate(v[field])}</span> : null}
+              {v[field] && VALID_FIELD[field] && v[VALID_FIELD[field]]
+                ? <span style={{ color: v[VALID_FIELD[field]] < new Date().toISOString().slice(0, 10) ? "#B91C1C" : C.midGray, fontWeight:600 }}>
+                    {" · valid until " + v[VALID_FIELD[field]]}</span> : null}
             </p>
             <p style={{ margin:"2px 0 0", fontSize:11.5, color: detail ? C.black : C.midGray, wordBreak:"break-word" }}>
               {detail || "Not given by the vendor"}
             </p>
             {detail && !v[field] && <p style={{ margin:"2px 0 0", fontSize:11, color:C.midGray }}>{how}</p>}
           </div>
+          {detail && !v[field] && VALID_FIELD[field] && (
+            <label style={{ display:"flex", flexDirection:"column", fontSize:10.5, color:C.midGray, flexShrink:0 }}>
+              Valid until
+              <input type="date" value={validUntil[field] || ""} min={new Date().toISOString().slice(0, 10)}
+                onChange={e => setValidUntil(x => ({ ...x, [field]: e.target.value }))}
+                style={{ height:30, borderRadius:8, border:`1px solid ${C.border}`, fontSize:12, padding:"0 6px" }} />
+            </label>
+          )}
           {detail && (
             <button onClick={() => markCheck(field, !v[field])} disabled={busy} className="btn"
               style={{ flexShrink:0, padding:"7px 12px", borderRadius:99, fontSize:12, fontWeight:800,

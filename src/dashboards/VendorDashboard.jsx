@@ -1471,8 +1471,12 @@ function VendorDashboard({ user, onLogout }) {
   /* The three things a new vendor has to do, in order. Business details are
      what PLUJ approves; a listing is what hosts book. */
   /* Same rule as the database (vendor_missing_items): the licence is optional. */
+  /* Texas sales tax details too since 20 Dec 2026 (counsel: PLUJ is a
+     marketplace provider; vendors declare whether their sales are taxable). */
+  const taxDone     = !!(listing?.sales_tax_status && String(listing?.sales_tax_history || "").trim().length >= 10 &&
+                         (listing?.sales_tax_status === "not_taxable" || String(listing?.sales_tax_permit || "").trim()));
   const legalDone   = !!(listing?.biz_legal && listing?.biz_type && String(listing?.ein || "").replace(/\D/g, "").length === 9 &&
-                         listing?.managing_members && listing?.biz_address && listing?.biz_state);
+                         listing?.managing_members && listing?.biz_address && listing?.biz_state) && taxDone;
   const detailsDone = !!(listing?.business_name && listing?.description && listing?.biz_phone &&
                          listing?.biz_city && listing?.biz_zip && listing?.service_areas) && legalDone;
   const hasListing  = (svcCount || 0) > 0;
@@ -1774,9 +1778,11 @@ function VendorDashboard({ user, onLogout }) {
                           const when = r.eventDate ? new Date(`${r.eventDate}T${r.startTime || "00:00"}:00`) : null;
                           const hrs = when && !isNaN(when.getTime()) ? (when.getTime() - Date.now())/3600000 : null;
                           const soon = hrs != null && hrs < 48;
+                          /* Counsel (Dec 2026): the host is owed everything back, and a
+                             vendor must repay what was already paid out to them. */
                           const msg = soon
-                            ? "Cancel this confirmed booking?\n\nThe event is less than 48 hours away. The customer will be refunded in full and we'll help them find a replacement. Late vendor cancellations affect your standing on PLUJ."
-                            : "Cancel this confirmed booking?\n\nThe customer will be refunded in full and notified so they can rebook.";
+                            ? "Cancel this confirmed booking?\n\nThe event is less than 48 hours away. The host is owed everything they paid: if they paid through PLUJ it is refunded from your Stripe balance, and you must repay anything already paid out to you. PLUJ will work to send them a list of other pros. Late vendor cancellations affect your standing on PLUJ."
+                            : "Cancel this confirmed booking?\n\nThe host is owed everything they paid: if they paid through PLUJ it is refunded from your Stripe balance, and you must repay anything already paid out to you. They'll be notified so they can rebook.";
                           if (window.confirm(msg)) respond(r.id, "cancelled");
                         }}
                         disabled={busyId===r.id} className="btn"
