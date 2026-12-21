@@ -6695,7 +6695,7 @@ function RequestDetailModal({ req, user, onClose, onUpdate, onCancel }) {
                 }} className="btn"
                 style={{ flex:1, padding:"10px 0", borderRadius:10, background:"#FEF2F2",
                          color:"#EF4444", border:"1px solid #FCA5A5", fontSize:13, fontWeight:600 }}>
-                {ico(lateCancel ? "✕ Cancel (fee applies)" : "✕ Cancel booking")}
+                {ico("✕ Cancel booking")}
               </button>
             )}
             {!canEdit && !canCancel && (
