@@ -184,6 +184,19 @@ export function translate(s) {
 /* For JS strings the app builds itself (alerts, document.title). */
 export function tr(s) { const t = translate(s); return t == null ? s : t; }
 
+/* Spanish for a list of strings whatever language is on screen: the Spanish
+   PDF of the legal pages can be downloaded from the English page too. A
+   string with no Spanish comes back unchanged. */
+export async function spanishOf(list) {
+  await loadDict();
+  return list.map(s => {
+    const key = String(s ?? "").replace(/\s+/g, " ").trim();
+    if (!key || !/[A-Za-z]/.test(key)) return s;
+    const found = lookup(key, 0);
+    return found == null ? s : found;
+  });
+}
+
 /* attrsOnly: a <textarea>'s own placeholder/title is translated, never what
    is typed in it (31 Oct: the pro's "Describe your business" hint was English). */
 function skip(el, attrsOnly = false) {

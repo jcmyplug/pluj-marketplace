@@ -60,3 +60,45 @@ describe("Spanish dictionary", () => {
     expect(bad).toEqual([]);
   });
 });
+
+/* Counsel (Dec 2026): "all material terms ... in Spanish in the same manner
+   they are provided in English", and the English and Spanish must match.
+   Every paragraph and heading of the four legal pages, their plain-words
+   summaries and the "What changed" list must have its Spanish, or the
+   Spanish reader silently gets English (or nothing they can rely on). */
+describe("legal pages in Spanish", () => {
+  const src = read("src/PlujMarketplace.jsx");
+  const dict = JSON.parse(read("src/i18n-es.json")).exact;
+  const block = (start, end) => {
+    const i = src.indexOf(start);
+    expect(i, start).toBeGreaterThan(-1);
+    return src.slice(i, src.indexOf(end, i));
+  };
+  const strings = (text) => [...text.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((m) => JSON.parse(`"${m[1]}"`));
+  const docs = ["Terms", "Privacy", "Cancellations and refunds", "Marketplace rules"];
+
+  it("every heading and paragraph of the four legal pages has Spanish", () => {
+    const info = block("const INFO_CONTENT = {", "\n};\n");
+    const missing = [];
+    for (const doc of docs) {
+      expect(info.includes(`  "${doc}": [`), doc).toBe(true);
+      const rows = [...info.slice(info.indexOf(`  "${doc}": [`)).split("\n  ],")[0].matchAll(/^    \[("(?:[^"\\]|\\.)*"), ("(?:[^"\\]|\\.)*")\],$/gm)];
+      expect(rows.length, doc).toBeGreaterThan(5);
+      for (const r of rows) for (const s of [JSON.parse(r[1]), JSON.parse(r[2])]) if (!dict[s]) missing.push(s.slice(0, 80));
+    }
+    expect(missing).toEqual([]);
+  });
+
+  it("the plain-words summaries and the 'What changed' list have Spanish", () => {
+    const list = [...strings(block("const LEGAL_SUMMARY = {", "\n};\n")), ...strings(block("const TERMS_CHANGES = [", "\n];\n"))]
+      .filter((s) => !docs.includes(s));
+    expect(list.length).toBeGreaterThan(20);
+    expect(list.filter((s) => !dict[s])).toEqual([]);
+  });
+
+  it("the conspicuous sections exist on the Terms page", () => {
+    const set = strings(block("export const LEGAL_CONSPICUOUS = new Set([", "]);"));
+    expect(set.length).toBe(7);
+    for (const h of set) expect(src.includes(`    [${JSON.stringify(h)}, `), h).toBe(true);
+  });
+});
