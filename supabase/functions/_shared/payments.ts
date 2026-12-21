@@ -308,24 +308,19 @@ export async function markPlanPaid(bookingId: string, paymentIntentId: string, a
     const svc = booking?.service_name || "your booking";
     const total = money(rows.reduce((n: number, r: any) => n + r.amount_cents, 0));
     const pct = (k: string) => Number((rows.find((r: any) => r.kind === k) || {}).percent || 0);
-    /* Refund reserve: for vendors without a track record the database moves
-       the first part to the day after the event (sql/2026-10-08-refund-reserve.sql). */
-    const due = (k: string) => String((rows.find((r: any) => r.kind === k) || {}).due_at || "");
-    const reserve = due("retainer") !== "" && due("retainer") >= due("event_day");
-    const parts = reserve
-      ? `${pct("retainer") + pct("event_day")}% the day after the event (the first ${pct("retainer")}% is held until then as a refund reserve), `
-        + `and ${pct("final")}% when the host approves (or 3 days after)`
-      : `${pct("retainer")}% a week before the event, ${pct("event_day")}% the day after, `
-        + `and ${pct("final")}% when the host approves (or 3 days after)`;
+    /* Nothing is released before the event (20 Dec 2026): the first two
+       parts both fall due at noon the day after. */
+    const parts = `${pct("retainer") + pct("event_day")}% the day after the event, `
+      + `and ${pct("final")}% when the host approves (or 3 days after); nothing before the event`;
     await notify(plan.vendor_id, "payment_received", "✅ Paid in full — booking secured",
       `The host paid ${total} for ${svc} on ${booking?.event_date || "the event date"}. It is locked in your Stripe balance `
       + `and PLUJ releases it to your bank in parts: ${parts}.`, bookingId);
     await notify(plan.host_id, "payment_received", "✅ Paid in full — your date is secured",
       `You paid ${money(rows.reduce((n: number, r: any) => n + chargedCents(r), 0))} for ${svc}. `
-      + `The vendor can't touch it yet: it is released in parts, and the last ${pct("final")}% only when you approve it after the event. `
+      + `It is in the vendor's own Stripe account, never with PLUJ, and nothing is released to the vendor before the event; the last ${pct("final")}% only when you approve it after the event. `
       + "If something goes wrong, press Report a problem and everything not yet released is frozen.", bookingId);
   }
-  // Anything already due (an event less than a week away): release it now.
+  // Anything already due (a payment made after the event): release it now.
   try { await releaseDue(bookingId); } catch (e) { console.warn("[payments] release after payment failed", (e as Error).message); }
   return pi;
 }

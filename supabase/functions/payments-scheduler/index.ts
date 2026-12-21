@@ -5,8 +5,8 @@
    Each run:
      1. finishes full payments whose webhook hasn't arrived
      2. releases what is due from vendors' locked Stripe balances to their
-        banks: 30% a week before the event, 50% the day after, 20% when the
-        host approves or 3 days after; never while a booking is paused (a
+        banks: nothing before the event, 80% the day after, 20% when the
+        host approves or 3 days after (20 Dec 2026); never while a booking is paused (a
         problem report or a chargeback)
      3. carries out cancellation refunds (from the vendor's Stripe balance) */
 

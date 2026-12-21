@@ -3405,9 +3405,10 @@ export async function getVendorApplication(vendorId) {
 /* ── Payments (Stripe; paid in full, locked in the vendor's Stripe balance) ──
    Server side: supabase/functions/payments* and sql/2026-10-07-payments.sql
    (section 13). The host pays everything when the vendor confirms; PLUJ
-   releases it to the vendor's bank in three parts (a week before, the day
-   after, when the host approves; 30/50/20, or 30/20/50 and 30/40/30 for a
-   vendor's first two bookings). A problem report
+   releases it to the vendor's bank after the event (20 Dec 2026: nothing
+   before it): the first two parts the day after, the last when the host
+   approves; 30/50/20, or 30/20/50 and 30/40/30 for a vendor's first two
+   bookings). A problem report
    freezes what isn't released. PLUJ never holds booking money; it only
    collects its service fees. Everything here is hidden while
    platform_settings.payments_enabled is not 'true'. */
@@ -13676,7 +13677,7 @@ export function BookingPayments({ req, user, onChanged }) {
               onClick={() => {
                 if (!window.confirm(`Release the remaining ${fmtUSD(lockedCents)} to the vendor now?\n\nOnly do this once you're happy with the service. It can't be undone.`)) return;
                 run("rel", () => paymentsRpc("approve_payment_release", { p_booking_id: plan.booking_id }))
-                  .then(ok => ok && setMsg("Released. The vendor gets it within a few minutes."));
+                  .then(ok => ok && setMsg("Released. The vendor's bank usually shows it in 1–2 business days."));
               }}>
               {busy === "rel" ? "Releasing…" : "Release the rest to the vendor"}
             </button>
@@ -13803,7 +13804,7 @@ export function VendorPayoutsCard({ user }) {
       </p>
       <p style={{ margin:"4px 0 10px", fontSize:12, color:C.midGray, lineHeight:1.55 }}>
         {ready
-          ? "Hosts pay in full upfront into your own Stripe balance. PLUJ releases it to your bank in parts (usually 30% a week before the event, 50% the day after, 20% when the host approves; until you've completed 3 bookings nothing is released before the event), so your automatic payouts stay off. Refunds and card disputes are handled in your Stripe dashboard."
+          ? "Hosts pay in full upfront into your own Stripe balance. Nothing is released before the event; then PLUJ releases it to your bank, usually 80% the day after and 20% when the host approves (or 3 days after), so your automatic payouts stay off. Refunds and card disputes are handled in your Stripe dashboard."
           : started
             ? "Stripe still needs a few details (identity and bank account) before hosts can pay you."
             : "You need your own Stripe account (free) before you can confirm paid bookings: hosts pay in full upfront into it, and PLUJ releases the money to your bank in parts. Stripe checks your identity and bank account, which also shows hosts you're a real business. It takes about 5 minutes."}
