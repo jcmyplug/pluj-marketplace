@@ -9,7 +9,9 @@
      "application fees". The vendor's automatic payouts are switched off
      (manual payouts), so the money stays locked in the vendor's Stripe
      balance, and PLUJ pays it out to the vendor's bank in three parts:
-       retainer   7 days before the event
+       retainer   the day after the event (20 Dec 2026: was 7 days before;
+                  nothing is paid out before the event, so a vendor's
+                  cancellation can always be refunded in full)
        event_day  the day after the event
        final      when the host approves it, or 3 days after the event
      The parts are 30/50/20, except for new vendors: 30/20/50 on their
@@ -508,7 +510,11 @@ export async function runPendingRefund(plan: any) {
         : Math.round(charged * pct);
       want = Math.min(want, charged - (p.refunded_cents || 0));
       if (want <= 0 || !p.stripe_payment_intent_id || !p.stripe_account_id) continue;
+      /* When the vendor cancelled (refund_less_fees false), the host gets
+         everything back, PLUJ's service fees included (Terms, "Fees"), so
+         PLUJ's application fee goes back too. */
       await stripe("POST", "/refunds", { payment_intent: p.stripe_payment_intent_id, amount: want,
+        ...(plan.refund_less_fees ? {} : { refund_application_fee: true }),
         metadata: { booking_id: plan.booking_id, payment_id: p.id, reason: "cancellation" } },
         `pluj-refund-${p.id}-${want}`, p.stripe_account_id);
       await db().from("booking_payments").update({ refunded_cents: (p.refunded_cents || 0) + want,

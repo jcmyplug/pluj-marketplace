@@ -102,3 +102,18 @@ describe("legal pages in Spanish", () => {
     for (const h of set) expect(src.includes(`    [${JSON.stringify(h)}, `), h).toBe(true);
   });
 });
+
+/* The four cancellation policies (20 Dec 2026) exist in three places: the
+   app (CANCEL_POLICIES), the database check constraints and refund function,
+   and the Cancellations and refunds page. */
+describe("cancellation policies", () => {
+  it("the app and the database list the same policies", () => {
+    const src = read("src/PlujMarketplace.jsx");
+    const ids = JSON.parse(src.match(/export const CANCEL_POLICY_IDS = (\[[^\]]+\])/)[1]);
+    const sql = read("sql/2026-12-20-cancel-policies.sql");
+    const chk = [...sql.matchAll(/check \(cancel_policy in \(([^)]+)\)\)/g)].map((m) => m[1].split(",").map((x) => x.trim().replace(/'/g, "")));
+    expect(chk.length).toBe(2);
+    for (const c of chk) expect(c).toEqual(ids);
+    for (const id of ids) expect(src.includes(`${id}:`), id).toBe(true);
+  });
+});

@@ -301,9 +301,17 @@ wrong, and it is worth knowing which before you "fix" it.
 - **Conspicuous sections** (bold, boxed, heading in capitals): risks, release,
   no warranty, liability limit, both indemnities, host due diligence
   (`LEGAL_CONSPICUOUS`).
-- **Refunds when a host cancels a paid booking**: 100% more than 7 days
-  before, 70% more than 5 and up to 7, 50% more than 3 and up to 5, 25% from 48
-  hours up to 3 days. No late-cancellation fee. **[DB]**
+- **Cancellation policies, chosen by the vendor per listing** and copied onto
+  each booking when it is made (`cancel_refund_percent`): Flexible (100% more
+  than 3 days before, 50% from 48 hours to 3 days), Standard (100% more than 7
+  days, 70% more than 5 to 7, 50% more than 3 to 5, 25% from 48 hours to 3
+  days), Strict (50% more than 30 days, nothing within 30), Non-refundable.
+  Shown on the listing before booking. With payment off, the same policy
+  applies between host and vendor. No late-cancellation fee. **[DB]**
+- **Nothing is paid out before the event**: 80% at noon the day after
+  (50% on a vendor's first booking, 70% on the second), the rest at host
+  approval or 3 days after. A vendor's cancellation is therefore always
+  refunded in full, PLUJ's fees included. **[DB]**
 - **Badges expire**: license, DSHS and TABC checks record a "valid until" date;
   the badge, and the blue Verified mark, come off on that date. **[DB]**
 - **Texas sales tax**: vendors declare whether their sales are taxable, their

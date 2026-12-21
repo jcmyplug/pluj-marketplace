@@ -62,6 +62,8 @@ import {
   maxListingOptions,
   maxListingAddons,
   getLegalMissing,
+  CANCEL_POLICIES,
+  CANCEL_POLICY_IDS,
   EVENT_TYPES,
   fetchRecaps,
   vendorNames,
@@ -411,7 +413,7 @@ function ServicesManager({ vendorId, onOpenBusiness, legalKey }) {
 
   const blank = { category:"food", subcategory:"", subcategories:[], name:"", service_type:"", description:"",
                   price_value:"", duration_hours:"", extra_hour_price:"", capacity_min:"", capacity_max:"", photos:[], packages:[], active:true, offsite:false, travel_miles:"", service_areas:"", addons:[], avail_days:[], avail_blocks:[], max_per_day:1, gap_hours:2, simultaneous:false, min_notice_hours:0,
-                  instant_book:false, instant_terms_accepted_at:null, instant_tick:false };
+                  instant_book:false, instant_terms_accepted_at:null, instant_tick:false, cancel_policy:"standard" };
 
   async function load() {
     setLoading(true);
@@ -451,6 +453,7 @@ function ServicesManager({ vendorId, onOpenBusiness, legalKey }) {
       instant_book: s.instant_book === true,
       instant_terms_accepted_at: s.instant_terms_accepted_at || null,
       instant_tick: !!s.instant_terms_accepted_at,
+      cancel_policy: CANCEL_POLICIES[s.cancel_policy] ? s.cancel_policy : "standard",
       name: s.name || "",
       service_type: s.service_type || "",
       description: s.description || "",
@@ -1055,6 +1058,34 @@ function ServicesManager({ vendorId, onOpenBusiness, legalKey }) {
               <option value={336}>2 weeks</option>
               <option value={720}>1 month</option>
             </select>
+          </div>
+
+          {/* Cancellation policy (20 Dec 2026): the vendor picks one of four set
+              policies; hosts see it before booking, and the database copies it
+              onto each booking, so a later change never affects existing ones. */}
+          <div style={{ marginTop:12, background:"#F9FAFB", border:`1px solid ${C.border}`, borderRadius:11, padding:"12px 14px" }}>
+            <p style={{ margin:0, fontSize:12.5, fontWeight:800 }}>Cancellation policy</p>
+            <p style={{ margin:"3px 0 9px", fontSize:11, color:C.midGray, lineHeight:1.5 }}>
+              Hosts see it before they book. It decides what a host gets back, after fees, if they cancel a booking
+              paid through PLUJ, and it is the policy between you for bookings paid outside PLUJ. If you cancel, the
+              host always gets everything back. Changing it later doesn't change bookings already made.
+            </p>
+            <div role="radiogroup" aria-label="Cancellation policy" style={{ display:"flex", flexDirection:"column", gap:6 }}>
+              {CANCEL_POLICY_IDS.map(id => {
+                const on = (editing.cancel_policy || "standard") === id;
+                return (
+                  <label key={id} style={{ display:"flex", gap:9, alignItems:"flex-start", cursor:"pointer", padding:"8px 10px",
+                                           borderRadius:9, border:`1.5px solid ${on ? "#000" : C.border}`, background:"#fff" }}>
+                    <input type="radio" name="cancel_policy" value={id} checked={on}
+                      onChange={() => setField("cancel_policy", id)} style={{ marginTop:2 }} />
+                    <span>
+                      <span style={{ display:"block", fontSize:12.5, fontWeight:800 }}>{CANCEL_POLICIES[id].name}</span>
+                      <span style={{ display:"block", fontSize:11, color:C.midGray, lineHeight:1.5 }}>{CANCEL_POLICIES[id].rule}</span>
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
           </div>
 
           {/* Instant booking: hosts book open dates without waiting for a reply. */}

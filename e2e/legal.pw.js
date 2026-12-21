@@ -3,7 +3,7 @@
    accept the new version. */
 import { test, expect } from "playwright/test";
 import { readFileSync } from "node:fs";
-import { mockBackend, spanish, settle } from "./mock.js";
+import { mockBackend, spanish, settle, listings, VERIFIED } from "./mock.js";
 
 const openFooter = async (page, label) => {
   await page.locator("footer button", { hasText: label }).first().click();
@@ -47,13 +47,16 @@ test("Terms: counsel's wording, the key sections in bold boxes, and a PDF in Eng
   expect(es.text).toContain("LIMITACI\\323N DE RESPONSABILIDAD");
 });
 
-test("Cancellations: the refund windows don't overlap and there is no late-cancellation fee (EN and ES)", async ({ page }) => {
+test("Cancellations: four set policies, windows that don't overlap, no late-cancellation fee (EN and ES)", async ({ page }) => {
   await mockBackend(page);
   await page.goto("/");
   await openFooter(page, /Cancellations/);
   const modal = page.locator(".modal-overlay").last();
-  await expect(modal).toContainText("100% if cancelled more than 7 days before the event start time");
-  await expect(modal).toContainText("70% if cancelled more than 5 days and up to 7 days before");
+  await expect(modal).toContainText("Each listing has a cancellation policy chosen by the vendor");
+  await expect(modal).toContainText("Standard: 100% if cancelled more than 7 days before; 70% if cancelled more than 5 days and up to 7 days before");
+  await expect(modal).toContainText("Strict: 50% if cancelled more than 30 days before; nothing if cancelled 30 days or less before.");
+  await expect(modal).toContainText("Non-refundable: nothing once the booking is confirmed.");
+  await expect(modal).toContainText("nothing is released to the vendor before the event");
   await expect(modal).not.toContainText("late-cancellation fee");
 
   const es = await page.context().newPage();
@@ -62,7 +65,8 @@ test("Cancellations: the refund windows don't overlap and there is no late-cance
   await es.goto("/");
   await openFooter(es, /Cancelaciones/);
   const m2 = es.locator(".modal-overlay").last();
-  await expect(m2).toContainText("100% si cancelas más de 7 días antes de la hora de inicio del evento");
+  await expect(m2).toContainText("Estándar: 100% si cancelas más de 7 días antes");
+  await expect(m2).toContainText("No reembolsable: nada una vez que la reserva está confirmada.");
   await expect(m2).not.toContainText("cancelación tardía");
   await expect(m2).not.toContainText("refunded");
 });
@@ -157,4 +161,19 @@ test("the new-terms screen is in Spanish for a Spanish speaker", async ({ page }
   for (const en of ["What changed", "Accept and continue", "Keep a copy", "I accept", "Payment Processor"]) {
     await expect(screen).not.toContainText(en);
   }
+});
+
+test("a listing shows its cancellation policy before booking (EN and ES)", async ({ page }) => {
+  const services = listings(1, VERIFIED, { cancel_policy: "strict" });
+  await mockBackend(page, { services });
+  await page.goto("/vendor/svc_aaaaaaaa-0000-0000-0000-000000000000");
+  await expect(page.getByText("Cancellation policy: Strict").first()).toBeVisible();
+  await expect(page.getByText("50% back more than 30 days before the event; nothing within 30 days.").first()).toBeVisible();
+
+  const es = await page.context().newPage();
+  await spanish(es);
+  await mockBackend(es, { services });
+  await es.goto("/vendor/svc_aaaaaaaa-0000-0000-0000-000000000000");
+  await expect(es.getByText(/Política de cancelación:\s*Estricta/).first()).toBeVisible();
+  await expect(es.getByText("Recibes el 50% más de 30 días antes del evento; nada dentro de los 30 días previos.").first()).toBeVisible();
 });
