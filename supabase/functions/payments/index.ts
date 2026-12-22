@@ -107,7 +107,7 @@ Deno.serve(async (req) => {
         /* One price: the part and PLUJ's host fee are ONE line, the amount the
            host was shown. Spanish when the host browses in Spanish. */
         const es = String(body.lang || "") === "es";
-        const part = row.kind === "deposit" ? (es ? "anticipo" : "down payment") : (es ? "resto del pago" : "the rest");
+        const part = row.kind === "deposit" ? (es ? "anticipo" : "down payment") : (es ? "pago restante" : "remaining payment");
         const lineItems: any[] = [{
           quantity: 1,
           price_data: {

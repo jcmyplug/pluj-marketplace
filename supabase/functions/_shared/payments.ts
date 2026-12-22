@@ -218,7 +218,7 @@ export async function verifyStripeSignature(payload: string, header: string | nu
 
 // ── Payment bookkeeping ──────────────────────────────────────────────────────
 export const KIND_LABEL: Record<string, string> = {
-  deposit: "Down payment", balance: "The rest",
+  deposit: "Down payment", balance: "Remaining payment",
   retainer: "First part", event_day: "Second part", final: "Final part",   // before 21 Dec 2026
 };
 
@@ -296,14 +296,14 @@ export async function markPaymentPaid(paymentId: string, paymentIntentId: string
   const { data: booking } = await db().from("booking_requests").select("id, service_name, event_date").eq("id", bookingId).single();
   if (plan) {
     const svc = booking?.service_name || "your booking";
-    const what = row.kind === "deposit" ? "the down payment" : "the rest of the payment";
+    const what = row.kind === "deposit" ? "the down payment" : "the remaining payment";
     await notify(plan.vendor_id, "payment_received", row.kind === "deposit" ? "✅ Down payment received" : "✅ Payment received",
       `The host sent ${what}, ${money(row.amount_cents)}, for ${svc} on ${booking?.event_date || "the event date"}. `
       + "It is in your Stripe account now, less Stripe's fee and any PLUJ fee, and Stripe pays it out to your bank on its usual schedule.",
       bookingId);
     await notify(plan.host_id, "payment_received", row.kind === "deposit" ? "✅ Down payment sent — your date is secured" : "✅ Payment sent",
       `You sent ${money(chargedCents(row))} to the vendor for ${svc}. It went through Stripe straight to the vendor's own Stripe account; PLUJ never holds it.`
-      + (allPaid ? " Nothing more is due on this booking." : " You send the rest only when you approve it."),
+      + (allPaid ? " Nothing more is due on this booking." : " You send the remaining payment only when you approve it."),
       bookingId);
   }
   return pi;
@@ -465,8 +465,8 @@ export async function remindDue(): Promise<number> {
     const { data: b } = await db().from("booking_requests").select("service_name, balance_due").eq("id", p.booking_id).maybeSingle();
     const when = b?.balance_due === "after_event" ? "after the event" : "by " + new Date(p.due_at)
       .toLocaleDateString("en-US", { timeZone: "America/Chicago", month: "short", day: "numeric", year: "numeric" });
-    await notify(plan.host_id, "payment_due", "💳 The rest of your payment is coming due",
-      `The rest for ${b?.service_name || "your booking"}, ${money(chargedCents(p))}, is due ${when} under the vendor's terms. `
+    await notify(plan.host_id, "payment_due", "💳 Your remaining payment is coming due",
+      `The remaining payment for ${b?.service_name || "your booking"}, ${money(chargedCents(p))}, is due ${when} under the vendor's terms. `
       + "Send it from My Requests when you approve it; it goes through Stripe straight to the vendor.", p.booking_id);
     n++;
   }

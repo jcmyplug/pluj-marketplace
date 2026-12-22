@@ -172,7 +172,7 @@ test("a listing shows its cancellation policy before booking (EN and ES)", async
   await expect(page.getByText("Cancellation policy: Strict").first()).toBeVisible();
   await expect(page.getByText("50% back more than 30 days before the event; nothing within 30 days.").first()).toBeVisible();
   /* 21 Dec 2026: the vendor's payment terms are shown before booking too. */
-  await expect(page.getByText("40% down payment to secure your date; the rest is due 10 days before the event.").first()).toBeVisible();
+  await expect(page.getByText("40% down payment to secure your date; the remaining payment is due 10 days before the event.").first()).toBeVisible();
 
   const es = await page.context().newPage();
   await spanish(es);
@@ -180,7 +180,7 @@ test("a listing shows its cancellation policy before booking (EN and ES)", async
   await es.goto("/vendor/svc_aaaaaaaa-0000-0000-0000-000000000000");
   await expect(es.getByText(/Política de cancelación:\s*Estricta/).first()).toBeVisible();
   await expect(es.getByText("Recibes el 50% más de 30 días antes del evento; nada dentro de los 30 días previos.").first()).toBeVisible();
-  await expect(es.getByText("Anticipo del 40% para asegurar tu fecha; el resto vence 10 días antes del evento.").first()).toBeVisible();
+  await expect(es.getByText("Anticipo del 40% para asegurar tu fecha; el pago restante vence 10 días antes del evento.").first()).toBeVisible();
 });
 
 /* Counsel, 21 Dec 2026: act on credible complaints and make the action

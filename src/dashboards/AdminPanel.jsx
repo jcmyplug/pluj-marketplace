@@ -643,7 +643,7 @@ const PROBLEM_LABEL = {
   no_show: "Vendor didn't show up", not_as_described: "Not what was promised",
   scam: "Possible scam", other: "Something else",
 };
-const KIND_SHORT = { deposit: "Down payment", balance: "Rest", retainer: "Retainer", event_day: "Event day", final: "Final" };
+const KIND_SHORT = { deposit: "Down payment", balance: "Remaining", retainer: "Retainer", event_day: "Event day", final: "Final" };
 
 function planMoney(plan) {
   const pays = plan.booking_payments || [];
@@ -734,7 +734,7 @@ function AdminPayments({ onChanged }) {
           <div>
             <p style={{ margin:0, fontSize:12.5, fontWeight:800 }}>Payments are {on ? "ON" : "OFF"}</p>
             <p style={{ margin:"2px 0 0", fontSize:11, color:C.midGray }}>
-              {on ? "Hosts approve and send each payment (down payment, then the rest) straight to the vendor's Stripe account." : "Bookings work as before: no payment is taken through PLUJ."}
+              {on ? "Hosts approve and send each payment (down payment, then the remaining payment) straight to the vendor's Stripe account." : "Bookings work as before: no payment is taken through PLUJ."}
             </p>
           </div>
           <button className="btn" disabled={!!busy} style={sbtn(on ? "#FEF2F2" : C.green, on ? "#B91C1C" : "#fff", on ? "#FCA5A5" : null)}
@@ -742,7 +742,7 @@ function AdminPayments({ onChanged }) {
               if (!on && st && !st.configured) { setErr("Connect Stripe first (add the secret key), then turn payments on."); return; }
               const q = on
                 ? "Turn payments OFF?\n\nNew bookings won't be set up for payment. Hosts can still send payments already due on existing bookings."
-                : `Turn payments ON${st && st.mode === "live" ? " with REAL money" : " (Stripe TEST mode)"}?\n\nFrom now on, vendors need their own Stripe account to confirm bookings. Each listing sets a down payment and when the rest is due; hosts approve and send each payment straight to the vendor's Stripe account, and Stripe pays vendors out on its own schedule. PLUJ never holds the money; it only collects the fees switched on below.`;
+                : `Turn payments ON${st && st.mode === "live" ? " with REAL money" : " (Stripe TEST mode)"}?\n\nFrom now on, vendors need their own Stripe account to confirm bookings. Each listing sets a down payment and when the remaining payment is due; hosts approve and send each payment straight to the vendor's Stripe account, and Stripe pays vendors out on its own schedule. PLUJ never holds the money; it only collects the fees switched on below.`;
               if (!window.confirm(q)) return;
               act("sw", () => setPaymentsEnabled(!on), on ? "Payments turned off." : "Payments turned on.");
             }}>
@@ -762,8 +762,8 @@ function AdminPayments({ onChanged }) {
       </h3>
       <p style={{ margin:"0 0 8px", fontSize:11.5, color:C.midGray, lineHeight:1.5 }}>
         Nothing is frozen by a report. If a claim is credible, act on the vendor promptly: a notice hosts see before
-        booking (Accounts → the vendor → Notice to hosts), suspension or removal. Keep the report and what you did:
-        lawyers for hosts may ask for PLUJ's records on a vendor.
+        booking (Accounts → the vendor → Notice to hosts), suspension or removal. Each report and notice is kept as a
+        record for 4 years, because lawyers for hosts may ask for what PLUJ has on a vendor.
       </p>
       {openProblems.length === 0 ? (
         <p style={{ fontSize:12, color:C.midGray, margin:"0 0 6px" }}>None open.</p>
@@ -807,7 +807,7 @@ function AdminPayments({ onChanged }) {
         const label = plan.status === "cancelled" ? [plan.refund_state === "failed" ? "Cancelled · refund FAILED" : "Cancelled", "#F3F4F6", C.midGray]
           : m.due === 0 ? ["Paid in full", C.greenSoft, C.green]
           : m.collected === 0 ? ["Down payment due", "#FFF7ED", "#C2410C"]
-          : ["Rest due", "#EFF6FF", "#1D4ED8"];
+          : ["Remaining payment due", "#EFF6FF", "#1D4ED8"];
         return (
           <div key={plan.booking_id} style={card}>
             <div style={{ display:"flex", justifyContent:"space-between", gap:8, alignItems:"flex-start" }}>

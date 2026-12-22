@@ -135,7 +135,9 @@ describe("PLUJ never holds or releases booking money", () => {
     const src = read("src/PlujMarketplace.jsx");
     const legal = src.slice(src.indexOf("const LEGAL_SUMMARY = {"), src.indexOf("export function TermsUpdateScreen"));
     for (const bad of ["is frozen", "are frozen", "stays locked", "locked in", "Payout schedule", "released in parts",
-                       "out of your payouts", "PLUJ instructs the Payment Processor"]) {
+                       "out of your payouts", "PLUJ instructs the Payment Processor",
+                       /* his "remaining payment" for "rest", and no required contact with PLUJ between users */
+                       "the rest is due", "then the rest", "Contact the vendor first, and let us know"]) {
       expect(legal.includes(bad), bad).toBe(false);
     }
   });

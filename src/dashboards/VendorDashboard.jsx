@@ -1117,7 +1117,7 @@ function ServicesManager({ vendorId, onOpenBusiness, legalKey }) {
               </label>
               {Number(editing.deposit_percent ?? 30) < 100 && (
                 <label style={{ display:"flex", flexDirection:"column", gap:3, fontSize:11, fontWeight:700, color:C.midGray }}>
-                  The rest is due
+                  Remaining payment is due
                   <select value={editing.balance_due || "days_before"} onChange={e => setField("balance_due", e.target.value)}
                     style={{ height:36, borderRadius:8, border:`1px solid ${C.border}`, fontSize:13, padding:"0 8px", background:"#fff" }}>
                     <option value="days_before">Days before the event</option>
@@ -1864,8 +1864,8 @@ function VendorDashboard({ user, onLogout }) {
                           /* Counsel (Dec 2026): the host is owed everything back, and a
                              vendor must repay what was already paid out to them. */
                           const msg = soon
-                            ? "Cancel this confirmed booking?\n\nThe event is less than 48 hours away. The host is owed everything they paid: if they paid through PLUJ it is refunded from your Stripe balance, and you must repay anything already paid out to you. PLUJ will work to send them a list of other pros. Late vendor cancellations affect your standing on PLUJ."
-                            : "Cancel this confirmed booking?\n\nThe host is owed everything they paid: if they paid through PLUJ it is refunded from your Stripe balance, and you must repay anything already paid out to you. They'll be notified so they can rebook.";
+                            ? "Cancel this confirmed booking?\n\nThe event is less than 48 hours away. The host is owed everything they paid: if they paid through PLUJ it is refunded from your Stripe account, and you still owe them anything your Stripe balance can't cover. PLUJ will work to send them a list of other pros. Late vendor cancellations affect your standing on PLUJ."
+                            : "Cancel this confirmed booking?\n\nThe host is owed everything they paid: if they paid through PLUJ it is refunded from your Stripe account, and you still owe them anything your Stripe balance can't cover. They'll be notified so they can rebook.";
                           if (window.confirm(msg)) respond(r.id, "cancelled");
                         }}
                         disabled={busyId===r.id} className="btn"

@@ -25,7 +25,7 @@
 -- No booking has a payment plan yet (payments have never been switched on),
 -- so nothing existing is converted.
 
--- ── 1. Listing settings: down payment and when the rest is due ─────────────
+-- ── 1. Listing settings: down payment and when the remaining payment is due ─────────────
 alter table public.vendor_services
   add column if not exists deposit_percent  integer not null default 30,
   add column if not exists balance_due      text    not null default 'days_before',
@@ -50,7 +50,7 @@ do $$ begin
 end $$;
 
 /* A booking keeps the terms its listing had when it was made: the
-   cancellation policy, the down payment and when the rest is due. */
+   cancellation policy, the down payment and when the remaining payment is due. */
 create or replace function public.booking_terms_snapshot()
  returns trigger
  language plpgsql
@@ -195,7 +195,7 @@ begin
         values (new.user_id, 'payment_due', '💳 Approve your down payment to ' || coalesce(vname, 'your vendor'),
                 coalesce(vname, 'Your vendor') || ' confirmed. To secure your date, approve the down payment of $'
                   || to_char(d_c / 100.0, 'FM999,999,990.00') || ' in My Requests. It goes through Stripe straight to the vendor; PLUJ never holds it.'
-                  || case when b_c > 0 then ' The rest, $' || to_char(b_c / 100.0, 'FM999,999,990.00') || ', is due ' || bal_txt
+                  || case when b_c > 0 then ' The remaining payment, $' || to_char(b_c / 100.0, 'FM999,999,990.00') || ', is due ' || bal_txt
                                              || ', and you send it only when you approve it.' else '' end,
                 new.id);
       else
@@ -307,7 +307,7 @@ create or replace function public.approve_payment_release(p_booking_id text)
  set search_path to 'public', 'pg_temp'
 as $function$
 begin
-  raise exception 'Payments go straight to the vendor when you send them, so there is nothing to release. Send the rest from My Requests when you approve it.';
+  raise exception 'Payments go straight to the vendor when you send them, so there is nothing to release. Send the remaining payment from My Requests when you approve it.';
 end $function$;
 
 -- ── 6. Report a problem: tells PLUJ and the vendor; freezes nothing ────────
@@ -478,3 +478,79 @@ create or replace view public.vendor_public as
 
 -- The new Terms version (2026-12-21) is switched on by
 -- 2026-12-21-terms-version.sql, once the site that shows those Terms is live.
+
+-- ── 8. Instant booking no longer needs locked payouts ───────────────────────
+/* With payments on, instant booking used to require the vendor's Stripe
+   payouts to be locked (manual). Payouts are Stripe's own automatic ones now,
+   so only the ability to take card payments is checked. */
+do $$
+declare f text; d text;
+  needle text := ' and coalesce(vp.stripe_payouts_locked, false)';
+begin
+  foreach f in array array['public.instant_book(text)', 'public.instant_book_confirm(uuid)'] loop
+    d := pg_get_functiondef(f::regprocedure);
+    if position(needle in d) = 0 then raise exception '%: payouts check not found', f; end if;
+    execute replace(d, needle, '');
+  end loop;
+end $$;
+
+-- ── 9. Problem reports and staff notices are kept as records ───────────────
+/* Counsel, 21 Dec 2026: lawyers for hosts are likely to ask for what PLUJ
+   has on a vendor. A report (and what PLUJ did about it) and every staff
+   notice are copied into legal_records and kept 4 years, so deleting a
+   booking or an account doesn't erase them. Privacy Policy, "How long we
+   keep things", says so. */
+alter table public.legal_records drop constraint if exists legal_records_kind_check;
+alter table public.legal_records add constraint legal_records_kind_check
+  check (kind = any (array['terms_acceptance', 'transaction', 'problem_report', 'staff_notice']));
+create unique index if not exists legal_records_problem_ref on public.legal_records (ref) where kind = 'problem_report';
+
+create or replace function public.legal_record_problem()
+ returns trigger
+ language plpgsql
+ security definer
+ set search_path to 'public', 'pg_temp'
+as $function$
+begin
+  insert into public.legal_records (kind, user_id, booking_id, ref, data, delete_after)
+  values ('problem_report', new.reporter_id, new.booking_id, new.id::text,
+          jsonb_build_object('report', to_jsonb(new),
+            'booking', (select jsonb_build_object('vendor_id', b.vendor_id, 'event_date', b.event_date,
+                                                  'service_name', b.service_name, 'status', b.status)
+                          from public.booking_requests b where b.id = new.booking_id),
+            'vendor', (select jsonb_build_object('business_name', vp.business_name, 'biz_legal', vp.biz_legal)
+                         from public.vendor_profiles vp
+                        where vp.id = (select vendor_id from public.booking_requests where id = new.booking_id))),
+          (new.created_at + interval '4 years')::date)
+  on conflict (ref) where kind = 'problem_report' do update set data = excluded.data;
+  return new;
+exception when others then
+  raise warning '[legal_record_problem] %: %', new.id, sqlerrm;
+  return new;
+end $function$;
+drop trigger if exists trg_legal_record_problem on public.booking_problems;
+create trigger trg_legal_record_problem after insert or update on public.booking_problems
+  for each row execute function public.legal_record_problem();
+
+create or replace function public.legal_record_staff_notice()
+ returns trigger
+ language plpgsql
+ security definer
+ set search_path to 'public', 'pg_temp'
+as $function$
+begin
+  if new.public_notice is distinct from old.public_notice then
+    insert into public.legal_records (kind, user_id, ref, data, delete_after)
+    values ('staff_notice', new.id, new.id::text || ':' || extract(epoch from clock_timestamp())::text,
+            jsonb_build_object('vendor_id', new.id, 'business_name', new.business_name,
+                               'notice', new.public_notice, 'previous', old.public_notice, 'by', auth.uid(), 'at', now()),
+            (now() + interval '4 years')::date);
+  end if;
+  return new;
+exception when others then
+  raise warning '[legal_record_staff_notice] %: %', new.id, sqlerrm;
+  return new;
+end $function$;
+drop trigger if exists trg_legal_record_staff_notice on public.vendor_profiles;
+create trigger trg_legal_record_staff_notice after update of public_notice on public.vendor_profiles
+  for each row execute function public.legal_record_staff_notice();
