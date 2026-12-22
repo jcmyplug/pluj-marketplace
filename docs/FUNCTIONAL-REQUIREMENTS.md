@@ -153,11 +153,12 @@ night by `sql/tests/selftest.sql`.
 18. **An unanswered request does not stay open forever.** At 80% of the host's
     chosen window both sides are warned; at 100% it closes. Anything still
     pending 24 hours before the event is cancelled automatically.
-19. **If a vendor cancels a confirmed booking, PLUJ works to send the host a
-    list of other approved vendors, at no extra cost.** Every admin is notified
-    with an internal target date (not a promise to the host). *(PLUJ's
-    commitments to hosts, in the Terms; reworded on counsel's advice, Dec 2026,
-    so it does not read as a guarantee or insurance.)*
+19. **If a vendor cancels a confirmed booking, PLUJ may send the host a list
+    of other approved vendors, at no extra cost.** Every admin is notified
+    with an internal target date (not a promise to the host). *(Booking and
+    payment tools for hosts, in the Terms. Owner, 22 Dec 2026: PLUJ works like
+    a directory and promises nothing about a booking; the deal is only between
+    host and vendor, who each report problems and review each other.)*
 20. **Build my event** covers Wedding Events (bridal showers, engagement
     parties, rehearsal dinners — everything around a wedding except the wedding
     itself), alongside the other occasions. Each step opens at its top; the

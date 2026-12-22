@@ -28,7 +28,7 @@ test("Terms: counsel's wording, the key sections in bold boxes, and a PDF in Eng
   await expect(modal).toContainText("(\"Stripe\" or the \"Payment Processor\")");
   await expect(modal).toContainText("The mandatory venue for Arbitration is in Harris County, Texas.");
   await expect(modal).toContainText("within two years after it arises");
-  await expect(modal).toContainText("At no extra cost to you, PLUJ will work to provide you with a list of vendors");
+  await expect(modal).toContainText("PLUJ may also, at no extra cost and at its discretion, send you a list of vendors");
   await expect(modal).not.toContainText("within one business day");
   await expect(modal).not.toContainText("If you are a California resident");
   /* Conspicuous: risks, release, no warranty, liability, both indemnities, host checks. */
@@ -204,14 +204,21 @@ test("Terms: counsel's 21 Dec wording, and PLUJ never holds or releases money (E
   const modal = page.locator(".modal-overlay").last();
   await expect(modal).toContainText("Before starting arbitration or any legal proceeding against PLUJ, you agree to contact us at info@pluj.us");
   await expect(modal).toContainText("you do not need to contact PLUJ before bringing a claim against another user");
-  /* 22 Dec 2026: hosts are asked to report and review; PLUJ isn't responsible for helping. */
-  await expect(modal).toContainText("PLUJ is not a party and is not responsible for helping");
-  await expect(modal).toContainText("we ask the host to tell PLUJ about it");
-  await expect(modal).toContainText("Telling PLUJ is not required before bringing a claim against the other user");
+  /* 22 Dec 2026: PLUJ works like a directory; the deal is only between host
+     and vendor, who each report problems and review each other; that is not
+     a condition for a claim, and PLUJ isn't responsible for helping. */
+  await expect(modal).toContainText("PLUJ works like a directory for events");
+  await expect(modal).toContainText("the other is responsible for telling PLUJ what happened");
+  await expect(modal).toContainText("PLUJ may help at its discretion, but PLUJ is not responsible for helping");
+  await expect(modal).toContainText("Telling PLUJ is not a condition for bringing a claim against the other user");
+  await expect(modal).toContainText("Booking and payment tools for hosts");
+  await expect(modal).not.toContainText("commitments to hosts");
+  await expect(modal).not.toContainText("PLUJ will work to");
+  await expect(modal).not.toContainText("PLUJ reviews every report");
   await expect(modal).toContainText("they are handled under the terms of this section.");
   await expect(modal).toContainText("you may choose to bring it in court according to applicable law.");
   await expect(modal).toContainText("claims for injunctive relief and sexual assault and/or sexual harassment claims");
-  await expect(modal).toContainText("Vendors listed on our Marketplace authorize PLUJ to issue those refunds on their behalf.");
+  await expect(modal).toContainText("Vendors listed on our Marketplace authorize PLUJ to process those refunds on their behalf; each refund is the vendor's, not PLUJ's.");
   await expect(modal).toContainText("PLUJ does not receive, hold, delay, freeze or release booking money");
   await expect(modal).not.toContainText("Payout schedule");
   await expect(modal).not.toContainText("is then frozen");
@@ -225,5 +232,8 @@ test("Terms: counsel's 21 Dec wording, and PLUJ never holds or releases money (E
   const m2 = es.locator(".modal-overlay").last();
   await expect(m2).toContainText("Antes de iniciar un arbitraje o cualquier procedimiento legal contra PLUJ");
   await expect(m2).toContainText("Cuándo se hacen los pagos");
+  await expect(m2).toContainText("PLUJ funciona como un directorio de eventos");
+  await expect(m2).toContainText("el otro es responsable de avisarle a PLUJ lo que pasó");
+  await expect(m2).toContainText("Avisarle a PLUJ no es una condición para presentar una reclamación contra el otro usuario");
   await expect(m2).not.toContainText("under the terms of this section");
 });

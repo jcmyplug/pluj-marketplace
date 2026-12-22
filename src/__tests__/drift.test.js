@@ -130,6 +130,19 @@ describe("cancellation policies", () => {
 
 /* Counsel, 21 Dec 2026: PLUJ must not hold, freeze, schedule or release
    booking money. Nothing on the legal pages may say it does. */
+describe("PLUJ is a directory, not a party to the deal", () => {
+  /* Owner, 22 Dec 2026: no wording may make PLUJ responsible for a booking,
+     a payment or the contract between host and vendor. */
+  it("the legal pages, home page and booking screens promise nothing about a booking", () => {
+    const files = ["src/PlujMarketplace.jsx", "src/dashboards/VendorDashboard.jsx"].map(read).join("\n");
+    for (const bad of ["PLUJ will work to", "PLUJ will also work to", "We'll work to send you other pros", "We work to send you other pros",
+                       "commitments to hosts", "PLUJ reviews every report", "part of the agreement between PLUJ, the host and the vendor",
+                       "chargebacks, account suspension", "PLUJ only confirms instantly", "real people at PLUJ help"]) {
+      expect(files.includes(bad), bad).toBe(false);
+    }
+  });
+});
+
 describe("PLUJ never holds or releases booking money", () => {
   it("the legal pages don't describe holds, freezes or payout schedules", () => {
     const src = read("src/PlujMarketplace.jsx");

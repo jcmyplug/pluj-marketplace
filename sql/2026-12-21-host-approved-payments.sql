@@ -353,7 +353,7 @@ begin
   insert into public.notifications (user_id, type, title, body, request_id)
   values (b.vendor_id, 'payment_problem', '⚠️ A host reported a problem',
           hname || ' reported a problem with ' || coalesce(nullif(b.service_name,''), 'your booking')
-            || '. Please reply to them in Messages. PLUJ reviews every report and may contact you.',
+            || '. Please reply to them in Messages. PLUJ may review it and contact you.',
           b.id);
 
   for a in
@@ -554,3 +554,24 @@ end $function$;
 drop trigger if exists trg_legal_record_staff_notice on public.vendor_profiles;
 create trigger trg_legal_record_staff_notice after update of public_notice on public.vendor_profiles
   for each row execute function public.legal_record_staff_notice();
+
+-- ── 10. A vendor's cancellation notice promises nothing on PLUJ's behalf ───
+/* Owner, 22 Dec 2026: PLUJ works like a directory and is not responsible for
+   the booking. The host's notice when a vendor cancels said PLUJ "will work
+   to send you a list of other approved pros"; now PLUJ "may also send" one.
+   Only the wording changes. If the text has already changed, this says so
+   and leaves the function alone. */
+do $$
+declare d text;
+  n1 text := 'At no extra cost, PLUJ will work ''';
+  n2 text := '''to send you a list of other approved pros who are free on your date, or open the booking ''';
+begin
+  d := pg_get_functiondef('public.handle_cancellation()'::regprocedure);
+  if position(n1 in d) = 0 or position(n2 in d) = 0 then
+    raise notice 'handle_cancellation: vendor-cancel wording not found, left as it is';
+  else
+    d := replace(d, n1, 'PLUJ may also ''');
+    d := replace(d, n2, '''send you a list of other approved pros who are free on your date, at no extra cost. Open the booking ''');
+    execute d;
+  end if;
+end $$;

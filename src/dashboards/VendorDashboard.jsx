@@ -1864,7 +1864,7 @@ function VendorDashboard({ user, onLogout }) {
                           /* Counsel (Dec 2026): the host is owed everything back, and a
                              vendor must repay what was already paid out to them. */
                           const msg = soon
-                            ? "Cancel this confirmed booking?\n\nThe event is less than 48 hours away. The host is owed everything they paid: if they paid through PLUJ it is refunded from your Stripe account, and you still owe them anything your Stripe balance can't cover. PLUJ will work to send them a list of other pros. Late vendor cancellations affect your standing on PLUJ."
+                            ? "Cancel this confirmed booking?\n\nThe event is less than 48 hours away. The host is owed everything they paid: if they paid through PLUJ it is refunded from your Stripe account, and you still owe them anything your Stripe balance can't cover. PLUJ may send them a list of other pros. Late vendor cancellations affect your standing on PLUJ."
                             : "Cancel this confirmed booking?\n\nThe host is owed everything they paid: if they paid through PLUJ it is refunded from your Stripe account, and you still owe them anything your Stripe balance can't cover. They'll be notified so they can rebook.";
                           if (window.confirm(msg)) respond(r.id, "cancelled");
                         }}
