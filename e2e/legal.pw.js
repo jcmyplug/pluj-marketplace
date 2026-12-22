@@ -56,7 +56,9 @@ test("Cancellations: four set policies, windows that don't overlap, no late-canc
   await expect(modal).toContainText("Standard: 100% if cancelled more than 7 days before; 70% if cancelled more than 5 days and up to 7 days before");
   await expect(modal).toContainText("Strict: 50% if cancelled more than 30 days before; nothing if cancelled 30 days or less before.");
   await expect(modal).toContainText("Non-refundable: nothing once the booking is confirmed.");
-  await expect(modal).toContainText("nothing is released to the vendor before the event");
+  await expect(modal).toContainText("PLUJ never holds, delays, freezes or releases your money");
+  await expect(modal).toContainText("You are charged only when you approve a payment in My Requests");
+  await expect(modal).not.toContainText("frozen");
   await expect(modal).not.toContainText("late-cancellation fee");
 
   const es = await page.context().newPage();
@@ -164,11 +166,13 @@ test("the new-terms screen is in Spanish for a Spanish speaker", async ({ page }
 });
 
 test("a listing shows its cancellation policy before booking (EN and ES)", async ({ page }) => {
-  const services = listings(1, VERIFIED, { cancel_policy: "strict" });
+  const services = listings(1, VERIFIED, { cancel_policy: "strict", deposit_percent: 40, balance_due: "days_before", balance_due_days: 10 });
   await mockBackend(page, { services });
   await page.goto("/vendor/svc_aaaaaaaa-0000-0000-0000-000000000000");
   await expect(page.getByText("Cancellation policy: Strict").first()).toBeVisible();
   await expect(page.getByText("50% back more than 30 days before the event; nothing within 30 days.").first()).toBeVisible();
+  /* 21 Dec 2026: the vendor's payment terms are shown before booking too. */
+  await expect(page.getByText("40% down payment to secure your date; the rest is due 10 days before the event.").first()).toBeVisible();
 
   const es = await page.context().newPage();
   await spanish(es);
@@ -176,4 +180,46 @@ test("a listing shows its cancellation policy before booking (EN and ES)", async
   await es.goto("/vendor/svc_aaaaaaaa-0000-0000-0000-000000000000");
   await expect(es.getByText(/Política de cancelación:\s*Estricta/).first()).toBeVisible();
   await expect(es.getByText("Recibes el 50% más de 30 días antes del evento; nada dentro de los 30 días previos.").first()).toBeVisible();
+  await expect(es.getByText("Anticipo del 40% para asegurar tu fecha; el resto vence 10 días antes del evento.").first()).toBeVisible();
+});
+
+/* Counsel, 21 Dec 2026: act on credible complaints and make the action
+   visible to hosts before they book. */
+test("a PLUJ staff notice on a vendor shows on the listing before booking", async ({ page }) => {
+  const noticed = { ...VERIFIED, public_notice: "PLUJ is reviewing a complaint about this vendor." };
+  const services = listings(1, noticed);
+  await mockBackend(page, { services, vendors: [noticed] });
+  await page.goto("/vendor/svc_aaaaaaaa-0000-0000-0000-000000000000");
+  await expect(page.getByText("Notice from PLUJ").first()).toBeVisible();
+  await expect(page.getByText("PLUJ is reviewing a complaint about this vendor.").first()).toBeVisible();
+});
+
+/* Counsel's second review (21 Dec 2026): pre-suit notice only for claims
+   against PLUJ, his arbitration wording, and nothing about PLUJ holding,
+   freezing or releasing money. */
+test("Terms: counsel's 21 Dec wording, and PLUJ never holds or releases money (EN and ES)", async ({ page }) => {
+  await mockBackend(page);
+  await page.goto("/");
+  await openFooter(page, /^Terms$/);
+  const modal = page.locator(".modal-overlay").last();
+  await expect(modal).toContainText("Before starting arbitration or any legal proceeding against PLUJ, you agree to contact us at info@pluj.us");
+  await expect(modal).toContainText("you do not need to contact PLUJ before bringing a claim against another user");
+  await expect(modal).toContainText("they are handled under the terms of this section.");
+  await expect(modal).toContainText("you may choose to bring it in court according to applicable law.");
+  await expect(modal).toContainText("claims for injunctive relief and sexual assault and/or sexual harassment claims");
+  await expect(modal).toContainText("Vendors listed on our Marketplace authorize PLUJ to issue those refunds on their behalf.");
+  await expect(modal).toContainText("PLUJ does not receive, hold, delay, freeze or release booking money");
+  await expect(modal).not.toContainText("Payout schedule");
+  await expect(modal).not.toContainText("is then frozen");
+  await expect(modal).not.toContainText("Ending Forced Arbitration");
+
+  const es = await page.context().newPage();
+  await spanish(es);
+  await mockBackend(es);
+  await es.goto("/");
+  await openFooter(es, /^Términos$/);
+  const m2 = es.locator(".modal-overlay").last();
+  await expect(m2).toContainText("Antes de iniciar un arbitraje o cualquier procedimiento legal contra PLUJ");
+  await expect(m2).toContainText("Cuándo se hacen los pagos");
+  await expect(m2).not.toContainText("under the terms of this section");
 });

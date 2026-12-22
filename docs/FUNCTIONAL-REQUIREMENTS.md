@@ -25,12 +25,14 @@ introduces them, keeps the record, and checks vendors before they are shown.
 
 **Money.** Online payment is **built and switched off** until Stripe approves
 the account (`platform_settings.payments_enabled = false`). While it is off,
-hosts pay vendors directly, as at launch. When it is on: the host pays the
-whole price once the vendor confirms; it sits in the vendor's Stripe balance
-and is released in parts (usually 30% a week before, 50% the day after, 20%
-when the host releases it or 3 days later; new vendors get everything after
-the event). See `STRIPE-SWITCH-ON-RUNBOOK.md`. Nothing in this document turns
-it on.
+hosts pay vendors directly, as at launch. When it is on (since counsel's
+second review, 21 Dec 2026): each listing sets a down payment (0–100%) and
+when the rest is due; the host is charged only when they approve a payment,
+and each goes through Stripe straight to the vendor's own Stripe account,
+which Stripe pays out on its own schedule. PLUJ never holds, freezes,
+schedules or releases booking money. PLUJ's host fee and vendor fee each have
+an on/off switch and a percentage in Admin → Payments (both off to start).
+See `STRIPE-SWITCH-ON-RUNBOOK.md`. Nothing in this document turns it on.
 
 ## 2. Who uses it
 
@@ -117,8 +119,9 @@ night by `sql/tests/selftest.sql`.
 ### Listings and price
 
 9. **One price.** The price a host sees is what they pay. When payments are on,
-   PLUJ's host fee (0% for a host's first 3 months, then 1%) is already inside
-   it; nothing is added at checkout.
+   PLUJ's host fee (only while switched on in Admin → Payments) is already
+   inside it; nothing is added at checkout. The rates in effect when a booking
+   is confirmed apply to all its payments.
 10. **The price on a booking is the price on the listing** — the chosen option
     plus every extra ticked — resolved by the database from the listing itself.
     A host cannot send a price; a vendor editing their listing later cannot
@@ -258,8 +261,9 @@ Naming these stops them being re-proposed as oversights:
 - **Take payment — yet.** Built, off until Stripe approves.
 - **Guarantee vendors.** Applications are reviewed and badges are checked on a
   date; neither is a guarantee. The Terms say exactly what each badge means.
-- **Arbitrate disputes** beyond freezing unreleased money when a problem is
-  reported (once payments are on).
+- **Arbitrate disputes** or hold money. A problem report tells PLUJ and the
+  vendor and freezes nothing; PLUJ may act on the vendor's account (a staff
+  notice hosts see before booking, suspension or removal).
 - **Operate outside Houston.** Other markets exist in the database and are off.
 - **Offer a mobile app.** Web only, built to work at phone width.
 
@@ -308,10 +312,15 @@ wrong, and it is worth knowing which before you "fix" it.
   days), Strict (50% more than 30 days, nothing within 30), Non-refundable.
   Shown on the listing before booking. With payment off, the same policy
   applies between host and vendor. No late-cancellation fee. **[DB]**
-- **Nothing is paid out before the event**: 80% at noon the day after
-  (50% on a vendor's first booking, 70% on the second), the rest at host
-  approval or 3 days after. A vendor's cancellation is therefore always
-  refunded in full, PLUJ's fees included. **[DB]**
+- **The host approves every payment**: the listing's down payment to secure
+  the date, then the rest when the host sends it (due a set number of days
+  before, on the event day, or after the event, as the listing says). The
+  terms are copied onto each booking when it is made. PLUJ only reminds; it
+  never holds, freezes or releases money. A vendor's cancellation refunds
+  everything the host paid, PLUJ's fees included, from the vendor's Stripe
+  account; payments not yet made are never charged. **[DB]**
+- **Staff notice**: PLUJ staff can put a short note on a vendor, shown on
+  their listings and cards before a host books. **[DB]**
 - **Badges expire**: license, DSHS and TABC checks record a "valid until" date;
   the badge, and the blue Verified mark, come off on that date. **[DB]**
 - **Texas sales tax**: vendors declare whether their sales are taxable, their

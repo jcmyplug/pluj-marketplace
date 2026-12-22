@@ -1,35 +1,33 @@
 /* PLUJ payments: code shared by the three edge functions
-     payments            host Checkout, vendor Stripe onboarding, admin actions
-     payments-scheduler  every 10 minutes: releases and refunds
+     payments            host pays a part when they approve it, vendor Stripe onboarding, admin actions
+     payments-scheduler  every 10 minutes: late confirmations, cancellation refunds, reminders
      stripe-webhook      Stripe's confirmations (a Connect webhook)
 
-   HOW MONEY MOVES (since 7 Oct 2026, night)
-     The host pays the FULL price upfront, as a "direct charge" on the
-     vendor's own Stripe account. PLUJ's service fees come to PLUJ as Stripe
-     "application fees". The vendor's automatic payouts are switched off
-     (manual payouts), so the money stays locked in the vendor's Stripe
-     balance, and PLUJ pays it out to the vendor's bank in three parts:
-       retainer   the day after the event (20 Dec 2026: was 7 days before;
-                  nothing is paid out before the event, so a vendor's
-                  cancellation can always be refunded in full)
-       event_day  the day after the event
-       final      when the host approves it, or 3 days after the event
-     The parts are 30/50/20, except for new vendors: 30/20/50 on their
-     first booking and 30/40/30 on their second (set by the database).
-     A problem report or a chargeback stops every release still to come, so
-     the locked money is there for refunds. Vendor accounts are created with
-     Stripe liable for their losses and the vendor paying Stripe's fees, so
-     refunds, chargebacks and negative balances are between the host, the
-     vendor and Stripe. Nothing is ever taken from PLUJ's own Stripe balance.
+   HOW MONEY MOVES (since 21 Dec 2026, after counsel's second review)
+     PLUJ never holds, freezes, schedules or releases booking money. Each
+     listing sets a down payment (0-100% of the price) and when the rest is
+     due. The host is charged only when THEY approve a payment: the down
+     payment to secure the date, and the rest when they choose to send it.
+     Each is a "direct charge" on the vendor's own Stripe account, so the
+     vendor is the seller, and Stripe pays it out to the vendor's bank on
+     Stripe's own automatic schedule. PLUJ's fees (a host fee added to the
+     host's price and a vendor fee taken from the vendor's payment, each with
+     its own on/off switch and percentage in Admin -> Payments) come to PLUJ
+     as Stripe "application fees". Stripe's card fee is charged to the
+     vendor's account (card_fees_paid_by = 'vendor'). Vendor accounts are
+     created with Stripe liable for their losses and the vendor paying
+     Stripe's fees, so refunds, chargebacks and negative balances are between
+     the host, the vendor and Stripe. Nothing is ever taken from PLUJ's own
+     Stripe balance.
 
    Stripe is called through its REST API with fetch, so there is no SDK to
    keep in step. Money is in cents throughout. The database side is
-   sql/2026-10-07-payments.sql (section 13).
+   sql/2026-10-07-payments.sql and sql/2026-12-21-host-approved-payments.sql.
 
-   Secrets (Supabase → Edge Functions → Secrets):
-     STRIPE_SECRET_KEY   sk_test_… while testing, sk_live_… when live
+   Secrets (Supabase -> Edge Functions -> Secrets):
+     STRIPE_SECRET_KEY   sk_test_... while testing, sk_live_... when live
    The webhook signing secret is saved in Vault by "Connect Stripe webhook"
-   in Admin → Payments; STRIPE_WEBHOOK_SECRET in the env overrides it. */
+   in Admin -> Payments; STRIPE_WEBHOOK_SECRET in the env overrides it. */
 
 import { createClient, SupabaseClient } from "npm:@supabase/supabase-js@2";
 
@@ -220,7 +218,8 @@ export async function verifyStripeSignature(payload: string, header: string | nu
 
 // ── Payment bookkeeping ──────────────────────────────────────────────────────
 export const KIND_LABEL: Record<string, string> = {
-  retainer: "First release", event_day: "Second release", final: "Final release",
+  deposit: "Down payment", balance: "The rest",
+  retainer: "First part", event_day: "Second part", final: "Final part",   // before 21 Dec 2026
 };
 
 /* Everything the host is charged for one part. */
@@ -228,38 +227,27 @@ export function chargedCents(p: any): number {
   return p.amount_cents + (p.host_fee_cents || 0) + (p.host_service_fee_cents || 0);
 }
 
-/* What the vendor gets paid out for one part: what was charged for it, less
-   Stripe's fee and PLUJ's fee on it, less anything refunded or disputed. */
+/* What the vendor received for one part: what was charged for it, less
+   Stripe's fee and PLUJ's fees on it, less anything refunded or disputed. */
 export function netCents(p: any): number {
   return Math.max(0, chargedCents(p) - (p.stripe_fee_cents || 0) - (p.platform_fee_cents || 0)
                      - (p.refunded_cents || 0) - (p.disputed_cents || 0));
 }
 
-/* Split a whole-charge amount across the parts in proportion to their size;
-   the last part takes the rounding. */
-function split(total: number, rows: any[]): number[] {
-  const sum = rows.reduce((n, r) => n + chargedCents(r), 0) || 1;
-  let left = total;
-  return rows.map((r, i) => {
-    if (i === rows.length - 1) return left;
-    const v = Math.round(total * chargedCents(r) / sum);
-    left -= v;
-    return v;
-  });
-}
-
-/* The host's full payment on the vendor's account succeeded: mark every part
-   paid, with its share of Stripe's fee and PLUJ's fee. Safe to call more
-   than once (the webhook and the scheduler can both see it). */
-export async function markPlanPaid(bookingId: string, paymentIntentId: string, account: string) {
+/* The host's payment of ONE part succeeded on the vendor's account: mark that
+   part paid, with Stripe's fee and PLUJ's fee on it. Safe to call more than
+   once (the webhook, the return page and the scheduler can all see it). */
+export async function markPaymentPaid(paymentId: string, paymentIntentId: string, account: string) {
   const pi = await stripe("GET", `/payment_intents/${paymentIntentId}`,
                           { expand: ["latest_charge.balance_transaction"] }, undefined, account);
   if (pi.status !== "succeeded") return pi;
 
+  const { data: row } = await db().from("booking_payments").select("*").eq("id", paymentId).maybeSingle();
+  const bookingId = row?.booking_id || pi.metadata?.booking_id || "?";
   /* 15 Nov 2026 security review: a correctly signed event is not enough on
      its own. The money has to have landed on THIS booking's vendor account,
-     for THIS booking, in full. Anything else is recorded for the admins and
-     the booking is not marked paid. */
+     for THIS part, in full. Anything else is recorded for the admins and
+     nothing is marked paid. */
   const { data: planRow } = await db().from("booking_payment_plans")
     .select("vendor_id, currency, stripe_account_id").eq("booking_id", bookingId).maybeSingle();
   const { data: vendorRow } = planRow
@@ -268,112 +256,100 @@ export async function markPlanPaid(bookingId: string, paymentIntentId: string, a
   const expectedAccount = planRow?.stripe_account_id || vendorRow?.stripe_account_id || null;
   const refuse = async (why: string) => {
     await tellAdmins("payment_problem", "⚠️ A payment did not match its booking",
-      `Stripe reported payment ${pi.id} for booking ${bookingId}, but ${why}. The booking was NOT marked paid. Check it in Stripe and Admin → Payments.`,
+      `Stripe reported payment ${pi.id} for booking ${bookingId}, but ${why}. Nothing was marked paid. Check it in Stripe and Admin → Payments.`,
       bookingId);
     return pi;
   };
-  if (!planRow) return refuse("the booking has no payment plan");
+  if (!row) return refuse("PLUJ has no such payment on the booking");
+  if (row.status === "paid") return pi;
+  if (!planRow) return refuse("the booking has no payments set up");
   if (!expectedAccount || expectedAccount !== account) return refuse("it arrived on a different Stripe account than the vendor's");
   if (pi.metadata?.booking_id && pi.metadata.booking_id !== bookingId) return refuse("Stripe has it recorded against another booking");
+  if (pi.metadata?.payment_id && pi.metadata.payment_id !== paymentId) return refuse("Stripe has it recorded against another payment");
   if (planRow.currency && pi.currency && String(pi.currency).toLowerCase() !== String(planRow.currency).toLowerCase()) {
     return refuse(`it was in ${pi.currency}, not ${planRow.currency}`);
+  }
+  if ((pi.amount_received || 0) < chargedCents(row)) {
+    return refuse(`Stripe received ${money(pi.amount_received || 0)} and the payment is ${money(chargedCents(row))}`);
   }
 
   const charge = pi.latest_charge || {};
   const details: any[] = charge.balance_transaction?.fee_details || [];
   const stripeFee = details.filter((d: any) => d.type === "stripe_fee").reduce((n: number, d: any) => n + (d.amount || 0), 0);
-
-  const { data: rows } = await db().from("booking_payments").select("*").eq("booking_id", bookingId)
-    .in("status", ["scheduled", "failed", "processing"]).order("due_at");
-  if (!rows || !rows.length) return pi;
-  const owed = rows.reduce((n: number, r: any) => n + chargedCents(r), 0);
-  if ((pi.amount_received || 0) < owed) {
-    return refuse(`Stripe received ${money(pi.amount_received || 0)} and the booking owes ${money(owed)}`);
-  }
-  const fees = split(stripeFee, rows);
-  const appFees = split(pi.application_fee_amount || 0, rows);
   const paidAt = new Date((charge.created || pi.created) * 1000).toISOString();
-  for (let i = 0; i < rows.length; i++) {
-    await db().from("booking_payments").update({
-      status: "paid", paid_at: paidAt, stripe_payment_intent_id: pi.id, stripe_charge_id: charge.id || null,
-      stripe_account_id: account, stripe_fee_cents: fees[i], platform_fee_cents: appFees[i],
-      last_error: null, next_attempt_at: null, updated_at: new Date().toISOString(),
-    }).eq("id", rows[i].id).neq("status", "paid");
+  await db().from("booking_payments").update({
+    status: "paid", paid_at: paidAt, stripe_payment_intent_id: pi.id, stripe_charge_id: charge.id || null,
+    stripe_account_id: account, stripe_fee_cents: stripeFee, platform_fee_cents: pi.application_fee_amount || 0,
+    last_error: null, next_attempt_at: null, updated_at: new Date().toISOString(),
+  }).eq("id", paymentId).neq("status", "paid");
+
+  const { data: rows } = await db().from("booking_payments").select("status").eq("booking_id", bookingId);
+  const allPaid = (rows || []).every((r: any) => r.status === "paid" || r.status === "cancelled");
+  await db().from("booking_requests").update({ payment_status: allPaid ? "paid_in_full" : "deposit_paid",
+    ...(allPaid ? { paid_at: new Date().toISOString() } : {}) }).eq("id", bookingId);
+  if (allPaid) {
+    await db().from("booking_payment_plans").update({ status: "paid", updated_at: new Date().toISOString() })
+      .eq("booking_id", bookingId).eq("status", "active");
   }
-  await db().from("booking_requests").update({ payment_status: "paid_in_full", paid_at: new Date().toISOString() }).eq("id", bookingId);
 
   const { data: plan } = await db().from("booking_payment_plans").select("*").eq("booking_id", bookingId).single();
   const { data: booking } = await db().from("booking_requests").select("id, service_name, event_date").eq("id", bookingId).single();
   if (plan) {
     const svc = booking?.service_name || "your booking";
-    const total = money(rows.reduce((n: number, r: any) => n + r.amount_cents, 0));
-    const pct = (k: string) => Number((rows.find((r: any) => r.kind === k) || {}).percent || 0);
-    /* Nothing is released before the event (20 Dec 2026): the first two
-       parts both fall due at noon the day after. */
-    const parts = `${pct("retainer") + pct("event_day")}% the day after the event, `
-      + `and ${pct("final")}% when the host approves (or 3 days after); nothing before the event`;
-    await notify(plan.vendor_id, "payment_received", "✅ Paid in full — booking secured",
-      `The host paid ${total} for ${svc} on ${booking?.event_date || "the event date"}. It is locked in your Stripe balance `
-      + `and PLUJ releases it to your bank in parts: ${parts}.`, bookingId);
-    await notify(plan.host_id, "payment_received", "✅ Paid in full — your date is secured",
-      `You paid ${money(rows.reduce((n: number, r: any) => n + chargedCents(r), 0))} for ${svc}. `
-      + `It is in the vendor's own Stripe account, never with PLUJ, and nothing is released to the vendor before the event; the last ${pct("final")}% only when you approve it after the event. `
-      + "If something goes wrong, press Report a problem and everything not yet released is frozen.", bookingId);
+    const what = row.kind === "deposit" ? "the down payment" : "the rest of the payment";
+    await notify(plan.vendor_id, "payment_received", row.kind === "deposit" ? "✅ Down payment received" : "✅ Payment received",
+      `The host sent ${what}, ${money(row.amount_cents)}, for ${svc} on ${booking?.event_date || "the event date"}. `
+      + "It is in your Stripe account now, less Stripe's fee and any PLUJ fee, and Stripe pays it out to your bank on its usual schedule.",
+      bookingId);
+    await notify(plan.host_id, "payment_received", row.kind === "deposit" ? "✅ Down payment sent — your date is secured" : "✅ Payment sent",
+      `You sent ${money(chargedCents(row))} to the vendor for ${svc}. It went through Stripe straight to the vendor's own Stripe account; PLUJ never holds it.`
+      + (allPaid ? " Nothing more is due on this booking." : " You send the rest only when you approve it."),
+      bookingId);
   }
-  // Anything already due (a payment made after the event): release it now.
-  try { await releaseDue(bookingId); } catch (e) { console.warn("[payments] release after payment failed", (e as Error).message); }
   return pi;
 }
 
-/* PLUJ's service fees. Nothing during an account's first N months on PLUJ;
-   after that PLUJ keeps platform_fee_after_intro_percent (3%) of each payment
-   from the vendor, and adds host_service_fee_after_intro_percent (1%) to the
-   host's payment. Each side counts from its own sign-up date. Both are
-   collected as Stripe application fees, which Stripe doesn't return on
-   refunds unless asked to. */
-function afterIntro(since: string | null, at: string | null, months: number): boolean {
-  if (!since || !at) return false;
-  const cutoff = new Date(since);
-  cutoff.setMonth(cutoff.getMonth() + months);
-  return new Date(at) >= cutoff;
+/* PLUJ's service fees (21 Dec 2026): two switches and two percentages in
+   platform_settings, set in Admin -> Payments. The host fee is added to the
+   host's price (inside the one price they see); the vendor fee is taken from
+   the vendor's payment. Both are collected as Stripe application fees, which
+   Stripe doesn't return on refunds unless asked to. */
+function pctSetting(s: Record<string, string>, on: string, pct: string): number {
+  if (String(s[on]) !== "true") return 0;
+  const n = Number(s[pct]);
+  return Number.isFinite(n) && n > 0 && n <= 30 ? n : 0;
 }
-export function vendorFeePercent(s: Record<string, string>, vendorSince: string | null, at: string | null): number {
-  return afterIntro(vendorSince, at, Number(s.platform_fee_intro_months ?? 3))
-    ? Number(s.platform_fee_after_intro_percent ?? 3) : Number(s.platform_fee_percent ?? 0);
+export function vendorFeePercent(s: Record<string, string>): number {
+  return pctSetting(s, "vendor_fee_on", "vendor_fee_percent");
 }
-export function hostFeePercent(s: Record<string, string>, hostSince: string | null, at: string): number {
-  return afterIntro(hostSince, at, Number(s.host_service_fee_intro_months ?? 3))
-    ? Number(s.host_service_fee_after_intro_percent ?? 1) : 0;
+export function hostFeePercent(s: Record<string, string>): number {
+  return pctSetting(s, "host_fee_on", "host_fee_percent");
 }
 
-/* Right before the full payment: work out (and save) the host's service fee
-   on each part, and PLUJ's whole application fee. */
-export async function prepareCharge(rows: any[], plan: any): Promise<{ total: number; appFee: number; base: number; hostFees: number; service: number }> {
+/* Right before the host pays one part: work out (and save) the host's fee on
+   it, and PLUJ's application fee, at the rates recorded on the booking when
+   it was confirmed (Terms, "Fees": later changes don't touch it). One price:
+   the host's fee is worked out on the booking's whole base, the same way the
+   site shows it (allIn in PlujMarketplace.jsx), and shared across the parts,
+   so the parts add up to the displayed price to the cent. */
+export async function prepareCharge(row: any, allRows: any[], plan: any): Promise<{ total: number; appFee: number; base: number; hostFees: number; service: number }> {
   const s = await settings();
-  const nowIso = new Date().toISOString();
-  const { data: host } = await db().from("profiles").select("created_at").eq("id", plan.host_id).single();
-  const { data: vendor } = await db().from("vendor_profiles").select("created_at").eq("id", plan.vendor_id).single();
-  const hostPct = hostFeePercent(s, host?.created_at || null, nowIso);
-  const vendorPct = vendorFeePercent(s, vendor?.created_at || null, nowIso);
-  let total = 0, appFee = 0, base = 0, hostFees = 0, service = 0;
-  /* One price: the host's fee is worked out on the booking's whole base, the
-     same way the site shows it (allIn in PlujMarketplace.jsx), then shared
-     across the parts, so the charge matches the displayed price to the cent. */
-  const baseSum = rows.reduce((n: number, r: any) => n + r.amount_cents, 0);
+  const hostPct = plan && plan.host_fee_pct != null ? Number(plan.host_fee_pct) : hostFeePercent(s);
+  const vendorPct = plan && plan.vendor_fee_pct != null ? Number(plan.vendor_fee_pct) : vendorFeePercent(s);
+  const live = allRows.filter((r: any) => r.status !== "cancelled");
+  const baseSum = live.reduce((n: number, r: any) => n + r.amount_cents, 0);
   const svcTotal = Math.round(baseSum * hostPct / 100);
-  let svcLeft = svcTotal;
-  for (let i = 0; i < rows.length; i++) {
-    const r = rows[i];
-    const svc = i === rows.length - 1 ? svcLeft : Math.round(svcTotal * r.amount_cents / (baseSum || 1));
-    svcLeft -= svc;
-    if (svc !== (r.host_service_fee_cents || 0)) {
-      await db().from("booking_payments").update({ host_service_fee_cents: svc }).eq("id", r.id);
-      r.host_service_fee_cents = svc;
-    }
-    total += chargedCents(r); base += r.amount_cents; hostFees += r.host_fee_cents || 0; service += svc;
-    appFee += svc + Math.round(r.amount_cents * vendorPct / 100);
+  const others = live.filter((r: any) => r.id !== row.id);
+  const isLast = others.every((r: any) => r.status === "paid");
+  const svc = isLast
+    ? Math.max(0, svcTotal - others.reduce((n: number, r: any) => n + (r.host_service_fee_cents || 0), 0))
+    : Math.round(svcTotal * row.amount_cents / (baseSum || 1));
+  if (svc !== (row.host_service_fee_cents || 0)) {
+    await db().from("booking_payments").update({ host_service_fee_cents: svc }).eq("id", row.id);
+    row.host_service_fee_cents = svc;
   }
-  return { total, appFee, base, hostFees, service };
+  const appFee = svc + Math.round(row.amount_cents * vendorPct / 100);
+  return { total: chargedCents(row), appFee, base: row.amount_cents, hostFees: row.host_fee_cents || 0, service: svc };
 }
 
 /* Bring a vendor's Stripe flags up to date (from Stripe, or from an
@@ -389,151 +365,110 @@ export async function saveVendorAccountFlags(vendorId: string, acct: any) {
   };
   await db().from("vendor_profiles").update(flags).eq("id", vendorId);
   return { details_submitted: flags.stripe_details_submitted, charges_enabled: flags.stripe_charges_enabled,
-           payouts_enabled: flags.stripe_payouts_enabled, payouts_locked: flags.stripe_payouts_locked };
+           payouts_enabled: flags.stripe_payouts_enabled };
 }
 
-/* Switch off the vendor's automatic payouts, so paid money stays in their
-   Stripe balance until PLUJ releases it. */
-export async function lockVendorPayouts(vendorId: string, accountId: string) {
-  const acct = await stripe("POST", `/accounts/${accountId}`, { settings: { payouts: { schedule: { interval: "manual" } } } });
-  return saveVendorAccountFlags(vendorId, acct);
-}
+/* Stripe pays vendors out on its own automatic schedule. An account that
+   still has the manual schedule PLUJ used before 21 Dec 2026 is switched
+   back to Stripe's daily automatic payouts. */
 export async function refreshVendorAccount(vendorId: string, accountId: string) {
-  const acct = await stripe("GET", `/accounts/${accountId}`);
-  if (acct.settings?.payouts?.schedule?.interval !== "manual") {
-    try { return await lockVendorPayouts(vendorId, accountId); }
-    catch (e) { console.warn("[payments] could not lock payouts", (e as Error).message); }
+  let acct = await stripe("GET", `/accounts/${accountId}`);
+  if (acct.settings?.payouts?.schedule?.interval === "manual") {
+    try { acct = await stripe("POST", `/accounts/${accountId}`, { settings: { payouts: { schedule: { interval: "daily" } } } }); }
+    catch (e) { console.warn("[payments] could not turn automatic payouts back on", (e as Error).message); }
   }
   return saveVendorAccountFlags(vendorId, acct);
 }
 
-/* The vendor's Stripe account, and whether it can take a locked payment. */
+/* The vendor's Stripe account, and whether it can take card payments. */
 export async function vendorAccount(vendorId: string): Promise<{ id: string | null; ready: boolean; name: string }> {
   const { data: vp } = await db().from("vendor_profiles")
-    .select("stripe_account_id, stripe_charges_enabled, stripe_payouts_locked, business_name, biz_legal").eq("id", vendorId).single();
-  let ready = !!vp?.stripe_charges_enabled && !!vp?.stripe_payouts_locked;
+    .select("stripe_account_id, stripe_charges_enabled, business_name, biz_legal").eq("id", vendorId).single();
+  let ready = !!vp?.stripe_charges_enabled;
   if (vp?.stripe_account_id && !ready) {
-    try { const f = await refreshVendorAccount(vendorId, vp.stripe_account_id); ready = f.charges_enabled && f.payouts_locked; }
+    try { const f = await refreshVendorAccount(vendorId, vp.stripe_account_id); ready = f.charges_enabled; }
     catch { /* keep false */ }
   }
   return { id: vp?.stripe_account_id || null, ready, name: vp?.business_name || vp?.biz_legal || "your vendor" };
 }
 
-/* Pay out to the vendor's bank every part that is due: its date has come
-   (or the host / an admin released it), the booking isn't paused, and no
-   problem is open. Payouts come from the vendor's own Stripe balance; if
-   Stripe hasn't made the money available yet, it waits for the next run.
-   Returns cents paid out. */
-export async function releaseDue(bookingId: string, opts: { force?: boolean } = {}) {
-  const { data: plan } = await db().from("booking_payment_plans").select("*").eq("booking_id", bookingId).single();
-  if (!plan) return 0;
-  if (plan.refund_state === "pending" || plan.refund_state === "failed") return 0;
-  /* A cancelled booking whose refund is settled: what the vendor keeps under
-     the cancellation policy is released straight away. */
-  const settled = plan.status === "cancelled";
-  const all = !!opts.force || settled;
-  if (!all && plan.status !== "active") return 0;
-  if (!opts.force) {
-    const { data: open } = await db().from("booking_problems").select("id").eq("booking_id", bookingId).eq("status", "open");
-    if ((open || []).length) return 0;
-  }
-  const nowIso = new Date().toISOString();
-  let q = db().from("booking_payments").select("*").eq("booking_id", bookingId).eq("status", "paid").is("transferred_at", null);
-  if (!all) q = q.lte("due_at", nowIso);
-  const { data: due } = await q.order("due_at");
-  if (!due || !due.length) return 0;
-
-  const account = due[0].stripe_account_id;
-  const bal = await stripe("GET", "/balance", {}, undefined, account);
-  let available = (bal.available || []).filter((b: any) => b.currency === (plan.currency || "usd"))
-                                        .reduce((n: number, b: any) => n + (b.amount || 0), 0);
-  let sent = 0;
-  for (const p of due) {
-    const net = netCents(p);
-    if (net > available) {
-      await db().from("booking_payment_plans").update({ last_error: "Waiting for Stripe to make the money available for payout",
-        updated_at: nowIso }).eq("booking_id", bookingId);
-      break;
-    }
-    let payoutId = "none";
-    if (net > 0) {
-      const po = await stripe("POST", "/payouts", {
-        amount: net, currency: plan.currency || "usd",
-        description: `PLUJ ${bookingId} ${p.kind}`,
-        metadata: { booking_id: bookingId, payment_id: p.id, kind: p.kind },
-      }, `pluj-payout-${p.id}`, account);
-      payoutId = po.id;
-      available -= net; sent += net;
-    }
-    await db().from("booking_payments").update({ transferred_cents: net, stripe_transfer_id: payoutId,
-      transferred_at: new Date().toISOString(), updated_at: new Date().toISOString() }).eq("id", p.id);
-  }
-
-  const { data: rest } = await db().from("booking_payments").select("status, transferred_at").eq("booking_id", bookingId);
-  const allOut = (rest || []).every((r: any) => r.status === "cancelled" || (r.status === "paid" && r.transferred_at));
-  await db().from("booking_payment_plans").update({
-    status: allOut && plan.status !== "cancelled" ? "released" : plan.status,
-    released_at: allOut ? new Date().toISOString() : plan.released_at,
-    last_error: sent > 0 || allOut ? null : plan.last_error, updated_at: new Date().toISOString(),
-  }).eq("booking_id", bookingId);
-
-  if (sent > 0) {
-    await notify(plan.vendor_id, "payout_sent", "💸 Money released to your bank",
-      `PLUJ released ${money(sent)} for booking ${bookingId} from your Stripe balance to your bank. Banks usually show it in 1–2 business days.`,
-      bookingId);
-  }
-  return sent;
-}
-
-/* Refund what the cancellation rules say, from the vendor's Stripe balance
-   (where the locked money is). PLUJ always keeps its service fees (Stripe
-   doesn't return application fees unless asked). When the HOST cancelled,
-   the refund is the policy's share of what is left after Stripe's card fee
-   and PLUJ's fees, so 7+ days out the vendor neither gains nor loses; when
-   the vendor cancelled, the host gets back everything they paid. Called by
-   the scheduler for plans with refund_state = 'pending'. */
+/* Refund what the cancellation rules say, from the vendor's Stripe account,
+   for what the host actually paid. When the vendor (or PLUJ) cancelled, the
+   host gets back everything they paid, PLUJ's fees included. When the HOST
+   cancelled, the booking's policy says what share of the price they get
+   back: the vendor keeps the rest of the price out of what was paid, and the
+   card fee and PLUJ's fees on what was paid are not refunded. Payments the
+   host had not made are never charged. Called by the scheduler for plans
+   with refund_state = 'pending'. */
 export async function runPendingRefund(plan: any) {
   const { data: pays } = await db().from("booking_payments").select("*")
     .eq("booking_id", plan.booking_id).eq("status", "paid").order("due_at", { ascending: false });
+  const rows = pays || [];
+  const left = (p: any) => chargedCents(p) - (p.refunded_cents || 0);
+  let want: number;
+  if (!plan.refund_less_fees) {
+    want = rows.reduce((n: number, p: any) => n + left(p), 0);
+  } else {
+    const keep = Math.round((plan.total_cents || 0) * (100 - Number(plan.refund_percent || 0)) / 100);
+    const net = rows.reduce((n: number, p: any) => n + left(p) - (p.stripe_fee_cents || 0) - (p.platform_fee_cents || 0), 0);
+    want = Math.max(0, Math.min(net - keep, rows.reduce((n: number, p: any) => n + left(p), 0)));
+  }
   let total = 0;
   try {
-    for (const p of pays || []) {
-      const charged = chargedCents(p);
-      const pct = Number(plan.refund_percent || 0) / 100;
-      let want = plan.refund_less_fees
-        ? Math.round((charged - (p.stripe_fee_cents || 0) - (p.platform_fee_cents || 0)) * pct)
-        : Math.round(charged * pct);
-      want = Math.min(want, charged - (p.refunded_cents || 0));
-      if (want <= 0 || !p.stripe_payment_intent_id || !p.stripe_account_id) continue;
-      /* When the vendor cancelled (refund_less_fees false), the host gets
-         everything back, PLUJ's service fees included (Terms, "Fees"), so
-         PLUJ's application fee goes back too. */
-      await stripe("POST", "/refunds", { payment_intent: p.stripe_payment_intent_id, amount: want,
+    for (const p of rows) {
+      if (want <= 0) break;
+      const take = Math.min(want, left(p));
+      if (take <= 0 || !p.stripe_payment_intent_id || !p.stripe_account_id) continue;
+      await stripe("POST", "/refunds", { payment_intent: p.stripe_payment_intent_id, amount: take,
         ...(plan.refund_less_fees ? {} : { refund_application_fee: true }),
         metadata: { booking_id: plan.booking_id, payment_id: p.id, reason: "cancellation" } },
-        `pluj-refund-${p.id}-${want}`, p.stripe_account_id);
-      await db().from("booking_payments").update({ refunded_cents: (p.refunded_cents || 0) + want,
+        `pluj-refund-${p.id}-${take}`, p.stripe_account_id);
+      await db().from("booking_payments").update({ refunded_cents: (p.refunded_cents || 0) + take,
         updated_at: new Date().toISOString() }).eq("id", p.id);
-      total += want;
+      want -= take; total += take;
     }
     await db().from("booking_payment_plans").update({ refund_state: "done", last_error: null,
       updated_at: new Date().toISOString() }).eq("booking_id", plan.booking_id);
-    await db().from("booking_requests").update({ payment_status: "refunded" }).eq("id", plan.booking_id);
-    try { await releaseDue(plan.booking_id); } catch (e) { console.warn("[payments] release after refund failed", (e as Error).message); }
     if (total > 0) {
+      await db().from("booking_requests").update({ payment_status: "refunded" }).eq("id", plan.booking_id);
       await notify(plan.host_id, "payment_refunded", "↩️ Refund on its way",
         `${money(total)} was refunded to your card for your cancelled booking. Banks usually show it within 5–10 business days.`,
         plan.booking_id);
       await notify(plan.vendor_id, "payment_refunded", "↩️ Refund sent to the host",
-        `${money(total)} was refunded to the host from your Stripe balance for the cancelled booking, under PLUJ's cancellation policy.`,
+        `${money(total)} was refunded to the host from your Stripe account for the cancelled booking, under its cancellation policy.`,
         plan.booking_id);
     }
   } catch (e) {
     await db().from("booking_payment_plans").update({ refund_state: "failed", last_error: (e as Error).message,
       updated_at: new Date().toISOString() }).eq("booking_id", plan.booking_id);
     await tellAdmins("payment_problem", "⚠️ A refund failed",
-      `The cancellation refund for booking ${plan.booking_id} failed: ${(e as Error).message}. The money is in the vendor's Stripe balance; `
-      + "retry from Admin → Payments.", plan.booking_id, "A PLUJ refund failed");
+      `The cancellation refund for booking ${plan.booking_id} failed: ${(e as Error).message}. `
+      + "It comes from the vendor's Stripe account; retry from Admin → Payments, or ask the vendor to refund it in their Stripe dashboard.",
+      plan.booking_id, "A PLUJ refund failed");
   }
   return total;
+}
+
+/* A reminder to the host when the rest of a booking is coming due (3 days
+   before its due date, or straight away if it is closer), once. PLUJ only
+   reminds; the host decides when to send it. */
+export async function remindDue(): Promise<number> {
+  const soon = new Date(Date.now() + 3 * 86400000).toISOString();
+  const { data: due } = await db().from("booking_payments")
+    .select("id, booking_id, amount_cents, host_fee_cents, host_service_fee_cents, due_at, kind")
+    .eq("kind", "balance").eq("status", "scheduled").is("reminded_at", null).lte("due_at", soon).limit(100);
+  let n = 0;
+  for (const p of due || []) {
+    const { data: plan } = await db().from("booking_payment_plans").select("host_id, status").eq("booking_id", p.booking_id).maybeSingle();
+    await db().from("booking_payments").update({ reminded_at: new Date().toISOString() }).eq("id", p.id);
+    if (!plan || plan.status === "cancelled") continue;
+    const { data: b } = await db().from("booking_requests").select("service_name, balance_due").eq("id", p.booking_id).maybeSingle();
+    const when = b?.balance_due === "after_event" ? "after the event" : "by " + new Date(p.due_at)
+      .toLocaleDateString("en-US", { timeZone: "America/Chicago", month: "short", day: "numeric", year: "numeric" });
+    await notify(plan.host_id, "payment_due", "💳 The rest of your payment is coming due",
+      `The rest for ${b?.service_name || "your booking"}, ${money(chargedCents(p))}, is due ${when} under the vendor's terms. `
+      + "Send it from My Requests when you approve it; it goes through Stripe straight to the vendor.", p.booking_id);
+    n++;
+  }
+  return n;
 }

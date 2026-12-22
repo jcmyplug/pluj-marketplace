@@ -1,32 +1,32 @@
 /* PLUJ payments: what signed-in people ask for.
    POST { action, ... } with the person's Supabase session token.
 
-   The host pays the full price upfront as a direct charge on the vendor's
-   own Stripe account; it stays locked there (the vendor's payouts are
-   manual) and PLUJ releases it in parts (see _shared/payments.ts).
+   Since 21 Dec 2026 the host is charged only when they approve a payment:
+   the down payment to secure the date, then the rest when they choose to
+   send it. Each is a direct charge on the vendor's own Stripe account, and
+   Stripe pays it out to the vendor on its own schedule. PLUJ holds, freezes
+   and releases nothing (see _shared/payments.ts).
 
    anyone    status
-   host      pay { booking_id, accept_terms }   → Stripe Checkout URL for the full price
+   host      pay { booking_id, payment_id, accept_terms }  → Stripe Checkout URL for that one part
              checkout_return { booking_id }     → records a finished Checkout
                                                   even if the webhook is late
    vendor    vendor_connect                     → Stripe onboarding URL
              vendor_refresh                     → account flags from Stripe
              vendor_dashboard                   → Stripe Dashboard URL
-   admin     admin_release  { booking_id, note }  → close problems and release everything left
-             admin_refund   { booking_id, amount_cents?, note, release_rest? }
-                                                → refund from the vendor's Stripe balance
-             admin_hold     { booking_id, hold, reason }
-             admin_dismiss  { problem_id, note }
-             admin_retry    { booking_id }      → retry a failed refund / release now
+   admin     admin_refund   { booking_id, amount_cents?, note }
+                                                → refund from the vendor's Stripe account, only on the
+                                                  vendor's written instruction or to correct a payment error
+             admin_close    { problem_id, note } → close a problem report
+             admin_retry    { booking_id }      → retry a failed cancellation refund now
              admin_connect_webhook
 
-   Host "Release the rest to the vendor" and "Report a problem" are database
-   functions (approve_payment_release, report_booking_problem). */
+   "Report a problem" is a database function (report_booking_problem). */
 
 import {
   CORS, json, PaymentsError, StripeError, db, settings, stripe, stripeKey, stripeMode, notify, money, SITE,
-  refreshVendorAccount, lockVendorPayouts, runPendingRefund, markPlanPaid, prepareCharge, chargedCents,
-  vendorAccount, releaseDue,
+  refreshVendorAccount, runPendingRefund, markPaymentPaid, prepareCharge, chargedCents,
+  vendorAccount, KIND_LABEL,
 } from "../_shared/payments.ts";
 
 const ALLOWED_RETURN = /^https:\/\/(www\.pluj\.us|pluj\.us|pluj-marketplace(-[a-z0-9-]+)?\.vercel\.app)$/;
@@ -64,26 +64,29 @@ Deno.serve(async (req) => {
         });
       }
 
-      // ── Host pays the full price through Stripe Checkout ────────────────
+      // ── Host pays one part, when they approve it ────────────────────────
       case "pay": {
-        let bookingId = body.booking_id;
-        if (!bookingId && body.payment_id) {
-          const { data: one } = await db().from("booking_payments").select("booking_id").eq("id", body.payment_id).single();
-          bookingId = one?.booking_id;
-        }
+        const bookingId = body.booking_id;
         const { data: plan } = await db().from("booking_payment_plans").select("*").eq("booking_id", bookingId).single();
         if (!plan || plan.host_id !== me.uid) throw new PaymentsError("Only the host of this booking can pay it.", 403);
         if (plan.status === "cancelled") throw new PaymentsError("This booking was cancelled.");
-        if (plan.status === "on_hold") throw new PaymentsError("This booking is paused while a problem is looked at.");
         if (body.accept_terms !== true) {
-          throw new PaymentsError("Please tick the box to accept the payment terms before paying.");
+          throw new PaymentsError("Please tick the box to approve this payment before paying.");
         }
-        const { data: rows } = await db().from("booking_payments").select("*").eq("booking_id", bookingId)
-          .in("status", ["scheduled", "failed"]).order("due_at");
-        if (!rows || !rows.length) throw new PaymentsError("This booking is already paid.");
+        const { data: all } = await db().from("booking_payments").select("*").eq("booking_id", bookingId).order("due_at");
+        const rows = all || [];
+        const deposit = rows.find((r: any) => r.kind === "deposit");
+        const row = body.payment_id ? rows.find((r: any) => r.id === body.payment_id)
+                                    : rows.find((r: any) => r.status === "scheduled" || r.status === "failed");
+        if (!row) throw new PaymentsError("Nothing is due on this booking.");
+        if (row.status === "paid") throw new PaymentsError("That payment is already made.");
+        if (!["scheduled", "failed"].includes(row.status)) throw new PaymentsError("That payment can't be made now.");
+        if (row.kind === "balance" && deposit && deposit.status !== "paid") {
+          throw new PaymentsError("Send the down payment first.");
+        }
         const { data: booking } = await db().from("booking_requests")
           .select("id, status, service_name, event_date, vendor_id").eq("id", bookingId).single();
-        if (!booking || !["confirmed", "accepted", "approved"].includes(booking.status)) {
+        if (!booking || !["confirmed", "accepted", "approved", "completed"].includes(booking.status)) {
           throw new PaymentsError("The vendor needs to confirm this booking before you can pay.");
         }
         const acct = await vendorAccount(booking.vendor_id);
@@ -94,28 +97,28 @@ Deno.serve(async (req) => {
           throw new PaymentsError("The vendor's Stripe account isn't ready to take payments yet. We've told them; try again later.");
         }
         const vendorName = acct.name;
-        const c = await prepareCharge(rows, plan);
+        const c = await prepareCharge(row, rows, plan);
         const now = new Date().toISOString();
-        // The host's acceptance of the payment terms: evidence if they later dispute the charge.
+        // The host's approval of this payment: evidence if they later dispute the charge.
         await db().from("booking_payment_plans").update({ host_accepted_at: now,
           host_accept_agent: (req.headers.get("user-agent") || "").slice(0, 300), updated_at: now }).eq("booking_id", bookingId);
 
         const base = returnBase(req);
-        /* One price: the booking and PLUJ's service fee are ONE line, the
-           amount the host was shown. Spanish when the host browses in Spanish. */
+        /* One price: the part and PLUJ's host fee are ONE line, the amount the
+           host was shown. Spanish when the host browses in Spanish. */
         const es = String(body.lang || "") === "es";
-        const finalPct = Number((rows.find((r: any) => r.kind === "final") || {}).percent || 20);
+        const part = row.kind === "deposit" ? (es ? "anticipo" : "down payment") : (es ? "resto del pago" : "the rest");
         const lineItems: any[] = [{
           quantity: 1,
           price_data: {
             currency: plan.currency || "usd", unit_amount: c.base + c.service,
             product_data: es
-              ? { name: `${booking.service_name || "Reserva"} con ${vendorName}, pago completo`,
+              ? { name: `${booking.service_name || "Reserva"} con ${vendorName}: ${part}`,
                   description: `Evento el ${booking.event_date}. Un solo precio${c.service > 0 ? ", incluye la tarifa de servicio de PLUJ" : ""}. `
-                    + `Queda en el saldo de Stripe del proveedor y se libera por partes; el último ${finalPct}% solo cuando lo apruebas después del evento.` }
-              : { name: `${booking.service_name || "Booking"} with ${vendorName}, paid in full`,
+                    + "Va directo a la cuenta de Stripe del proveedor; PLUJ nunca lo guarda." }
+              : { name: `${booking.service_name || "Booking"} with ${vendorName}: ${part}`,
                   description: `Event on ${booking.event_date}. One price${c.service > 0 ? ", includes PLUJ's service fee" : ""}. `
-                    + `Held in the vendor's Stripe balance and released in parts; the last ${finalPct}% only when you approve it after the event.` },
+                    + "Goes straight to the vendor's own Stripe account; PLUJ never holds it." },
           },
         }];
         // Only when an admin has set card fees to be paid by hosts (off by default).
@@ -130,15 +133,16 @@ Deno.serve(async (req) => {
           line_items: lineItems,
           payment_intent_data: {
             application_fee_amount: c.appFee > 0 && c.appFee < c.total ? c.appFee : undefined,
-            description: `PLUJ booking ${bookingId} — paid in full`,
-            metadata: { booking_id: bookingId, kind: "full", host_terms_accepted_at: now },
+            description: `PLUJ booking ${bookingId}: ${KIND_LABEL[row.kind] || row.kind}`,
+            metadata: { booking_id: bookingId, payment_id: row.id, kind: row.kind, host_approved_at: now },
           },
-          metadata: { booking_id: bookingId, kind: "full" },
+          metadata: { booking_id: bookingId, payment_id: row.id, kind: row.kind },
           success_url: `${base}/?payment=success&booking=${encodeURIComponent(bookingId)}`,
           cancel_url: `${base}/?payment=cancelled&booking=${encodeURIComponent(bookingId)}`,
-        }, undefined, acct.id);
-        await db().from("booking_payments").update({ stripe_checkout_session_id: session.id, stripe_account_id: acct.id })
-          .eq("booking_id", bookingId).in("status", ["scheduled", "failed"]);
+        }, `pluj-checkout-${row.id}-${now}`, acct.id);
+        await db().from("booking_payments").update({ stripe_checkout_session_id: session.id, stripe_account_id: acct.id, updated_at: now })
+          .eq("id", row.id);
+        await db().from("booking_payment_plans").update({ stripe_account_id: acct.id }).eq("booking_id", bookingId).is("stripe_account_id", null);
         return json({ url: session.url });
       }
 
@@ -148,12 +152,12 @@ Deno.serve(async (req) => {
         const { data: pays } = await db().from("booking_payments").select("id, status, stripe_checkout_session_id, stripe_account_id")
           .eq("booking_id", body.booking_id).not("stripe_checkout_session_id", "is", null).in("status", ["scheduled", "failed"]);
         let paid = 0;
-        const p = (pays || []).find((x: any) => x.stripe_account_id);
-        if (p) {
+        for (const p of pays || []) {
+          if (!p.stripe_account_id) continue;
           const cs = await stripe("GET", `/checkout/sessions/${p.stripe_checkout_session_id}`, {}, undefined, p.stripe_account_id);
           if (cs.payment_status === "paid" && cs.payment_intent) {
-            const pi = await markPlanPaid(body.booking_id, typeof cs.payment_intent === "string" ? cs.payment_intent : cs.payment_intent.id,
-                                          p.stripe_account_id);
+            const pi = await markPaymentPaid(p.id, typeof cs.payment_intent === "string" ? cs.payment_intent : cs.payment_intent.id,
+                                             p.stripe_account_id);
             if (pi?.status === "succeeded") paid++;
           }
         }
@@ -163,8 +167,8 @@ Deno.serve(async (req) => {
       /* ── Vendor: their own Stripe account ─────────────────────────────
          Created so that Stripe, not PLUJ, is responsible for the account's
          losses (refunds and chargebacks it can't cover), and the vendor pays
-         Stripe's fees. Its automatic payouts are switched off so PLUJ can
-         release locked money in parts. */
+         Stripe's fees. Stripe pays it out on its own automatic schedule;
+         PLUJ never controls payouts (21 Dec 2026). */
       case "vendor_connect":
       case "vendor_refresh":
       case "vendor_dashboard": {
@@ -202,9 +206,6 @@ Deno.serve(async (req) => {
           }, `pluj-account-${me.uid}`);
           acct = a.id;
           await db().from("vendor_profiles").update({ stripe_account_id: acct, stripe_updated_at: new Date().toISOString() }).eq("id", me.uid);
-          // Paid money stays locked in the vendor's Stripe balance until PLUJ releases it.
-          try { await lockVendorPayouts(me.uid, acct); }
-          catch (e) { console.warn("[payments] could not lock payouts", (e as Error).message); }
         }
         const base = returnBase(req);
         const link = await stripe("POST", "/account_links", {
@@ -221,22 +222,14 @@ Deno.serve(async (req) => {
     const now = new Date().toISOString();
 
     switch (action) {
-      case "admin_release": {
-        await db().from("booking_problems").update({ status: "released", resolution_note: body.note || null,
-          resolved_by: me.uid, resolved_at: now }).eq("booking_id", body.booking_id).eq("status", "open");
-        await db().from("booking_payment_plans").update({ status: "active", hold_reason: null, host_approved_at: now,
-          updated_at: now }).eq("booking_id", body.booking_id).eq("status", "on_hold");
-        await db().from("booking_payments").update({ due_at: now, updated_at: now })
-          .eq("booking_id", body.booking_id).eq("status", "paid").is("transferred_at", null);
-        const sent = await releaseDue(body.booking_id, { force: true });
-        return json({ ok: true, sent_cents: sent });
-      }
-
       case "admin_refund": {
+        /* Only on the vendor's written instruction, or to correct a payment
+           error. PLUJ does not decide disputes between hosts and vendors. */
+        if (!String(body.note || "").trim()) throw new PaymentsError("Say why (the vendor's instruction, or the payment error).");
         const { data: plan } = await db().from("booking_payment_plans").select("*").eq("booking_id", body.booking_id).single();
         if (!plan) throw new PaymentsError("No payments on this booking.");
         const { data: pays } = await db().from("booking_payments").select("*")
-          .eq("booking_id", body.booking_id).eq("status", "paid").order("due_at", { ascending: false });   // locked parts first
+          .eq("booking_id", body.booking_id).eq("status", "paid").order("due_at", { ascending: false });
         const refundable = (pays || []).reduce((n: number, p: any) => n + chargedCents(p) - (p.refunded_cents || 0), 0);
         let left = body.amount_cents == null ? refundable : Math.min(Number(body.amount_cents), refundable);
         if (!(left > 0)) throw new PaymentsError("There is nothing left to refund.");
@@ -246,54 +239,27 @@ Deno.serve(async (req) => {
           const charged = chargedCents(p) - (p.refunded_cents || 0);
           const take = Math.min(charged, left);
           if (take <= 0 || !p.stripe_payment_intent_id || !p.stripe_account_id) continue;
-          // From the vendor's Stripe balance; PLUJ's service fee is not returned.
           await stripe("POST", "/refunds", { payment_intent: p.stripe_payment_intent_id, amount: take,
             metadata: { booking_id: body.booking_id, payment_id: p.id, reason: "admin refund" } },
             `pluj-adminrefund-${p.id}-${p.refunded_cents}-${take}`, p.stripe_account_id);
           await db().from("booking_payments").update({ refunded_cents: (p.refunded_cents || 0) + take, updated_at: now }).eq("id", p.id);
           left -= take; refunded += take;
         }
-        const full = refunded >= refundable;
-        await db().from("booking_problems").update({ status: full ? "refunded" : "partly_refunded",
-          resolution_note: body.note || null, resolved_by: me.uid, resolved_at: now })
-          .eq("booking_id", body.booking_id).eq("status", "open");
-        if (full) {
-          await db().from("booking_payments").update({ status: "cancelled", updated_at: now })
-            .eq("booking_id", body.booking_id).in("status", ["scheduled", "failed"]);
-        }
-        await db().from("booking_payment_plans").update({
-          status: full ? "cancelled" : (body.release_rest ? "active" : "on_hold"),
-          host_approved_at: body.release_rest ? now : plan.host_approved_at,
-          hold_reason: full || body.release_rest ? null : plan.hold_reason, updated_at: now,
-        }).eq("booking_id", body.booking_id);
-        if (full) await db().from("booking_requests").update({ payment_status: "refunded" }).eq("id", body.booking_id);
+        if (refunded >= refundable) await db().from("booking_requests").update({ payment_status: "refunded" }).eq("id", body.booking_id);
         await notify(plan.host_id, "payment_refunded", "↩️ Refund on its way",
           `${money(refunded)} was refunded to your card for booking ${body.booking_id}. Banks usually show it within 5–10 business days.`
-          + (body.note ? ` Note from PLUJ: ${body.note}` : ""), body.booking_id);
+          + ` Note from PLUJ: ${body.note}`, body.booking_id);
         await notify(plan.vendor_id, "payment_refunded", "Refund issued to the host",
-          `${money(refunded)} was refunded to the host from your Stripe balance for booking ${body.booking_id}.`
-          + (body.note ? ` Note from PLUJ: ${body.note}` : ""), body.booking_id);
-        let sent = 0;
-        if (!full && body.release_rest) sent = await releaseDue(body.booking_id, { force: true });
-        return json({ ok: true, refunded_cents: refunded, sent_cents: sent });
+          `${money(refunded)} was refunded to the host from your Stripe account for booking ${body.booking_id}.`
+          + ` Note from PLUJ: ${body.note}`, body.booking_id);
+        return json({ ok: true, refunded_cents: refunded });
       }
 
-      case "admin_hold": {
-        await db().from("booking_payment_plans").update({
-          status: body.hold ? "on_hold" : "active", hold_reason: body.hold ? (body.reason || "Paused by PLUJ") : null, updated_at: now,
-        }).eq("booking_id", body.booking_id).in("status", body.hold ? ["active"] : ["on_hold"]);
-        return json({ ok: true });
-      }
-
+      case "admin_close":
       case "admin_dismiss": {
-        const { data: pr } = await db().from("booking_problems").update({ status: "dismissed",
+        const { data: pr } = await db().from("booking_problems").update({ status: "closed",
           resolution_note: body.note || null, resolved_by: me.uid, resolved_at: now }).eq("id", body.problem_id).select().single();
         if (pr) {
-          const { data: still } = await db().from("booking_problems").select("id").eq("booking_id", pr.booking_id).eq("status", "open");
-          if (!(still || []).length) {
-            await db().from("booking_payment_plans").update({ status: "active", hold_reason: null, updated_at: now })
-              .eq("booking_id", pr.booking_id).eq("status", "on_hold");
-          }
           await notify(pr.reporter_id, "payment_problem", "Your report was reviewed",
             "PLUJ reviewed the problem you reported and closed it." + (body.note ? ` Note from PLUJ: ${body.note}` : ""), pr.booking_id);
         }
@@ -303,12 +269,10 @@ Deno.serve(async (req) => {
       case "admin_retry": {
         const { data: plan } = await db().from("booking_payment_plans").select("*").eq("booking_id", body.booking_id).single();
         if (!plan) throw new PaymentsError("No payments on this booking.");
-        if (plan.refund_state === "failed" || plan.refund_state === "pending") {
-          await db().from("booking_payment_plans").update({ refund_state: "pending" }).eq("booking_id", body.booking_id);
-          await runPendingRefund({ ...plan, refund_state: "pending" });
-        }
-        const sent = await releaseDue(body.booking_id);
-        return json({ ok: true, sent_cents: sent });
+        if (plan.refund_state !== "failed" && plan.refund_state !== "pending") throw new PaymentsError("No refund is waiting on this booking.");
+        await db().from("booking_payment_plans").update({ refund_state: "pending" }).eq("booking_id", body.booking_id);
+        const refunded = await runPendingRefund({ ...plan, refund_state: "pending" });
+        return json({ ok: true, refunded_cents: refunded });
       }
 
       case "admin_connect_webhook": {

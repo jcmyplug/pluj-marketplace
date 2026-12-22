@@ -26,6 +26,8 @@ import {
   paymentsOn,
   adminLoadPayments,
   setPaymentsEnabled,
+  setPlatformSetting,
+  loadPlatformSettings,
   fmtUSD,
   sb,
   isOriginAllowed,
@@ -404,6 +406,9 @@ function VendorReview({ vendorId, onDecided }) {
         Speaks: {(Array.isArray(v.languages) && v.languages.length ? v.languages : ["en"]).join(", ")}
       </p>
 
+      <H>Notice to hosts</H>
+      <StaffNoticeEditor vendorId={vendorId} current={v.public_notice || ""} since={v.public_notice_at} onSaved={load} />
+
       <H>Listings ({listings.length})</H>
       {listings.length === 0 ? (
         <p style={{ margin:0, fontSize:12, color:C.midGray }}>
@@ -506,13 +511,139 @@ function VendorReview({ vendorId, onDecided }) {
   );
 }
 
-/* ── Payments: Stripe status, the on/off switch, reported problems, and every
-   booking's payment, locked in the vendor's Stripe balance. Server side: supabase/functions/payments. */
+/* Counsel (21 Dec 2026): act promptly on vendors with credible complaints,
+   and if they are not removed, make the action visible to hosts before they
+   book. This note shows on the vendor's listings and cards. */
+function StaffNoticeEditor({ vendorId, current, since, onSaved }) {
+  const [text, setText] = useState(current);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr]   = useState("");
+  useEffect(() => { setText(current); }, [current]);
+  async function save(value) {
+    setBusy(true); setErr("");
+    const { data, error } = await sb.from("vendor_profiles").eq("id", vendorId).update({ public_notice: value || null });
+    setBusy(false);
+    if (error || (Array.isArray(data) && data.length === 0)) { setErr((error && error.message) || "The notice did not save."); return; }
+    if (onSaved) onSaved();
+  }
+  return (
+    <div>
+      <p style={{ margin:"0 0 6px", fontSize:11.5, color:C.midGray, lineHeight:1.5 }}>
+        Hosts see this on the vendor's listings and cards before they book, for example while PLUJ reviews a credible
+        complaint. Keep it factual. Leave it empty for no notice.
+        {current && since ? ` Shown since ${new Date(since).toLocaleDateString("en-US", { month:"short", day:"numeric", year:"numeric" })}.` : ""}
+      </p>
+      <textarea value={text} maxLength={300} onChange={e => setText(e.target.value)}
+        placeholder="e.g. PLUJ is reviewing a complaint about this vendor."
+        style={{ width:"100%", minHeight:56, borderRadius:8, border:`1px solid ${C.border}`, fontSize:12.5, padding:"7px 9px",
+                 boxSizing:"border-box", fontFamily:"'Figtree', system-ui, sans-serif" }} />
+      <div style={{ display:"flex", gap:6, marginTop:6 }}>
+        <button className="btn" disabled={busy || text.trim() === (current || "").trim()} onClick={() => save(text.trim())}
+          style={{ padding:"6px 12px", borderRadius:8, fontSize:12, fontWeight:800, background:"#000", color:"#fff", border:"none" }}>
+          {busy ? "Saving…" : current ? "Update notice" : "Show notice"}
+        </button>
+        {current && (
+          <button className="btn" disabled={busy} onClick={() => save("")}
+            style={{ padding:"6px 12px", borderRadius:8, fontSize:12, fontWeight:700, background:"#fff", color:C.midGray, border:`1px solid ${C.border}` }}>
+            Remove notice
+          </button>
+        )}
+      </div>
+      {err && <p style={{ margin:"6px 0 0", fontSize:11.5, color:"#B91C1C" }}>{err}</p>}
+    </div>
+  );
+}
+
+/* PLUJ's two fees (21 Dec 2026): each with its own on/off switch and an
+   editable percentage. The host fee is added to the host's price (inside the
+   one price they see); the vendor fee is taken from the vendor's payment.
+   Stripe's own card fee is charged to the vendor's Stripe account. */
+function AdminFees() {
+  const [s, setS]       = useState(null);
+  const [pct, setPct]   = useState({ host_fee_percent: "", vendor_fee_percent: "" });
+  const [busy, setBusy] = useState("");
+  const [err, setErr]   = useState("");
+  const [ok, setOk]     = useState("");
+  const load = React.useCallback(async () => {
+    const v = await loadPlatformSettings();
+    setS({ ...v });
+    setPct({ host_fee_percent: v.host_fee_percent ?? "1", vendor_fee_percent: v.vendor_fee_percent ?? "3" });
+  }, []);
+  useEffect(() => { load(); }, [load]);
+  if (!s) return null;
+  async function save(key, value, okText) {
+    setBusy(key); setErr(""); setOk("");
+    const r = await setPlatformSetting(key, value);
+    setBusy("");
+    if (r.error) { setErr(r.error); return; }
+    setOk(okText); load();
+  }
+  const rows = [
+    ["host", "Host service fee", "Added to the host's price, inside the one price they see before paying."],
+    ["vendor", "Vendor service fee", "Taken from each payment the vendor receives, with Stripe's card fee."],
+  ];
+  return (
+    <div style={{ background:"#fff", border:`1px solid ${C.border}`, borderRadius:12, padding:"12px 14px", marginBottom:10 }}>
+      <p style={{ margin:0, fontSize:13, fontWeight:800 }}>PLUJ's fees</p>
+      <p style={{ margin:"2px 0 8px", fontSize:11, color:C.midGray, lineHeight:1.5 }}>
+        Each fee applies to bookings confirmed after you change it; bookings already confirmed keep the rates they had.
+        The Terms promise hosts and vendors written notice before PLUJ starts charging a fee or raises one, so send that
+        first. Stripe's own card fee is charged to the vendor's Stripe account either way.
+      </p>
+      {rows.map(([who, label, help]) => {
+        const onKey = `${who}_fee_on`, pctKey = `${who}_fee_percent`;
+        const isOn = String(s[onKey]) === "true";
+        const n = Number(pct[pctKey]);
+        const valid = Number.isFinite(n) && n > 0 && n <= 30;
+        return (
+          <div key={who} style={{ display:"flex", gap:10, alignItems:"center", justifyContent:"space-between", flexWrap:"wrap",
+                                  padding:"8px 0", borderTop:`1px solid ${C.border}` }}>
+            <div style={{ minWidth:0, flex:"1 1 220px" }}>
+              <p style={{ margin:0, fontSize:12.5, fontWeight:800 }}>
+                {label}: {isOn ? <span style={{ color:C.green }}>ON · {s[pctKey]}%</span> : <span style={{ color:C.midGray }}>OFF (not charged)</span>}
+              </p>
+              <p style={{ margin:"2px 0 0", fontSize:11, color:C.midGray }}>{help}</p>
+            </div>
+            <label style={{ display:"flex", alignItems:"center", gap:4, fontSize:12 }}>
+              <input type="number" min="0.1" max="30" step="0.1" value={pct[pctKey]}
+                onChange={e => setPct(x => ({ ...x, [pctKey]: e.target.value }))}
+                style={{ width:64, height:30, borderRadius:8, border:`1px solid ${C.border}`, padding:"0 6px", fontSize:12 }} />%
+            </label>
+            <button className="btn" disabled={!!busy || !valid || String(pct[pctKey]) === String(s[pctKey])}
+              onClick={() => save(pctKey, String(n), `${label} set to ${n}%.`)}
+              style={{ padding:"6px 10px", borderRadius:8, fontSize:11.5, fontWeight:700, background:"#fff", color:C.black, border:`1px solid ${C.border}` }}>
+              Save %
+            </button>
+            <button className="btn" disabled={!!busy}
+              onClick={() => {
+                const q = isOn
+                  ? `Turn the ${label.toLowerCase()} OFF?\n\nBookings confirmed from now on won't include it.`
+                  : `Turn the ${label.toLowerCase()} ON at ${s[pctKey]}%?\n\nOnly do this after hosts and vendors have had written notice. Bookings confirmed from now on will include it.`;
+                if (!window.confirm(q)) return;
+                save(onKey, isOn ? "false" : "true", isOn ? `${label} turned off.` : `${label} turned on.`);
+              }}
+              style={{ padding:"6px 12px", borderRadius:8, fontSize:11.5, fontWeight:800, border:"none",
+                       background: isOn ? "#FEF2F2" : C.green, color: isOn ? "#B91C1C" : "#fff" }}>
+              {busy === onKey ? "Saving…" : isOn ? "Turn off" : "Turn on"}
+            </button>
+          </div>
+        );
+      })}
+      {err && <p style={{ margin:"6px 0 0", fontSize:11.5, color:"#B91C1C" }}>{err}</p>}
+      {ok && <p style={{ margin:"6px 0 0", fontSize:11.5, color:C.green, fontWeight:700 }}>✓ {ok}</p>}
+    </div>
+  );
+}
+
+/* ── Payments: Stripe status, the on/off switch, PLUJ's fees, problem reports
+   and every booking's payments. Since 21 Dec 2026 PLUJ holds, freezes and
+   releases nothing: hosts send each payment straight to the vendor's Stripe
+   account. Server side: supabase/functions/payments. */
 const PROBLEM_LABEL = {
   no_show: "Vendor didn't show up", not_as_described: "Not what was promised",
   scam: "Possible scam", other: "Something else",
 };
-const KIND_SHORT = { retainer: "Retainer", event_day: "Event day", final: "Final" };
+const KIND_SHORT = { deposit: "Down payment", balance: "Rest", retainer: "Retainer", event_day: "Event day", final: "Final" };
 
 function planMoney(plan) {
   const pays = plan.booking_payments || [];
@@ -521,9 +652,8 @@ function planMoney(plan) {
   const collected = paid.reduce((n, p) => n + charged(p), 0);
   const refunded  = paid.reduce((n, p) => n + (p.refunded_cents || 0), 0);
   const plujFees  = paid.reduce((n, p) => n + (p.platform_fee_cents || 0), 0);
-  const released  = paid.reduce((n, p) => n + (p.transferred_cents || 0), 0);
-  const locked    = paid.filter(p => !p.transferred_at).reduce((n, p) => n + charged(p) - (p.refunded_cents || 0), 0);
-  return { collected, refunded, plujFees, released, locked, pays };
+  const due       = pays.filter(p => p.status === "scheduled" || p.status === "failed").reduce((n, p) => n + charged(p), 0);
+  return { collected, refunded, plujFees, due, pays };
 }
 
 function AdminPayments({ onChanged }) {
@@ -534,7 +664,7 @@ function AdminPayments({ onChanged }) {
   const [err, setErr]       = useState("");
   const [ok, setOk]         = useState("");
   const [amt, setAmt]       = useState({});   // partial refund, dollars, per booking
-  const [note, setNote]     = useState({});   // note to host/vendor, per booking
+  const [note, setNote]     = useState({});   // reason / note to host and vendor, per booking or report
   const [loading, setLoad]  = useState(true);
 
   const load = React.useCallback(async () => {
@@ -558,6 +688,7 @@ function AdminPayments({ onChanged }) {
 
   const on = paymentsOn();
   const plansById = Object.fromEntries((data.plans || []).map(p => [p.booking_id, p]));
+  const bookingsById = data.bookings || {};
   const openProblems = (data.problems || []).filter(p => p.status === "open");
   const card = { background:"#F9FAFB", border:`1px solid ${C.border}`, borderRadius:12, padding:"12px 14px", marginBottom:10 };
   const sbtn = (bg, fg, bd) => ({ padding:"6px 11px", borderRadius:8, fontSize:11.5, fontWeight:700, cursor:"pointer",
@@ -603,15 +734,15 @@ function AdminPayments({ onChanged }) {
           <div>
             <p style={{ margin:0, fontSize:12.5, fontWeight:800 }}>Payments are {on ? "ON" : "OFF"}</p>
             <p style={{ margin:"2px 0 0", fontSize:11, color:C.midGray }}>
-              {on ? "New confirmed bookings are paid in full and released 30 / 50 / 20." : "Bookings work as before: no payment is taken through PLUJ."}
+              {on ? "Hosts approve and send each payment (down payment, then the rest) straight to the vendor's Stripe account." : "Bookings work as before: no payment is taken through PLUJ."}
             </p>
           </div>
           <button className="btn" disabled={!!busy} style={sbtn(on ? "#FEF2F2" : C.green, on ? "#B91C1C" : "#fff", on ? "#FCA5A5" : null)}
             onClick={() => {
               if (!on && st && !st.configured) { setErr("Connect Stripe first (add the secret key), then turn payments on."); return; }
               const q = on
-                ? "Turn payments OFF?\n\nNew bookings won't be charged. Payments already scheduled on existing bookings still run."
-                : `Turn payments ON${st && st.mode === "live" ? " with REAL money" : " (Stripe TEST mode)"}?\n\nFrom now on, vendors need their own Stripe account to confirm bookings. The host pays in full upfront into the vendor's locked Stripe balance, released in parts (30/50/20; 30/20/50 and 30/40/30 on a vendor's first two bookings). PLUJ only collects its service fees.\n\nOnly turn on LIVE payments after Stripe confirms vendors can't pay themselves out.`;
+                ? "Turn payments OFF?\n\nNew bookings won't be set up for payment. Hosts can still send payments already due on existing bookings."
+                : `Turn payments ON${st && st.mode === "live" ? " with REAL money" : " (Stripe TEST mode)"}?\n\nFrom now on, vendors need their own Stripe account to confirm bookings. Each listing sets a down payment and when the rest is due; hosts approve and send each payment straight to the vendor's Stripe account, and Stripe pays vendors out on its own schedule. PLUJ never holds the money; it only collects the fees switched on below.`;
               if (!window.confirm(q)) return;
               act("sw", () => setPaymentsEnabled(!on), on ? "Payments turned off." : "Payments turned on.");
             }}>
@@ -620,49 +751,45 @@ function AdminPayments({ onChanged }) {
         </div>
       </div>
 
+      <AdminFees />
+
       {loading && <p style={{ fontSize:12, color:C.midGray }}>Loading payments…</p>}
 
-      {/* Problems first: unreleased money is frozen until one of these is decided */}
-      <h3 style={{ margin:"16px 0 8px", fontSize:14, fontWeight:800 }}>
+      {/* Problem reports: PLUJ doesn't hold or decide payments; it reviews
+          the report and acts on the vendor's account when a claim is credible. */}
+      <h3 style={{ margin:"16px 0 4px", fontSize:14, fontWeight:800 }}>
         Problems reported {openProblems.length > 0 && <span style={{ color:"#B91C1C" }}>({openProblems.length})</span>}
       </h3>
+      <p style={{ margin:"0 0 8px", fontSize:11.5, color:C.midGray, lineHeight:1.5 }}>
+        Nothing is frozen by a report. If a claim is credible, act on the vendor promptly: a notice hosts see before
+        booking (Accounts → the vendor → Notice to hosts), suspension or removal. Keep the report and what you did:
+        lawyers for hosts may ask for PLUJ's records on a vendor.
+      </p>
       {openProblems.length === 0 ? (
         <p style={{ fontSize:12, color:C.midGray, margin:"0 0 6px" }}>None open.</p>
       ) : openProblems.map(pr => {
         const plan = plansById[pr.booking_id] || {};
-        const m = plan.booking_id ? planMoney(plan) : { locked: 0 };
-        const b = plan.booking_requests || {};
+        const b = (plan.booking_requests) || bookingsById[pr.booking_id] || {};
+        const hostId = plan.host_id || b.user_id, vendorId = plan.vendor_id || b.vendor_id;
         return (
           <div key={pr.id} style={{ ...card, background:"#FEF2F2", borderColor:"#FCA5A5" }}>
             <p style={{ margin:0, fontSize:12.5, fontWeight:800, color:"#991B1B" }}>
               <Ico n="flag" /> {PROBLEM_LABEL[pr.kind] || pr.kind} · {b.service_name || "Booking"} · {b.event_date || ""}
             </p>
             <p style={{ margin:"3px 0 0", fontSize:11.5, color:C.midGray }}>
-              Host {names[plan.host_id] || "—"} → vendor {names[plan.vendor_id] || "—"} · locked {fmtUSD(m.locked)} ·
+              Host {names[hostId] || "—"} → vendor {names[vendorId] || "—"} ·{" "}
               reported {new Date(pr.created_at).toLocaleString("en-US", { month:"short", day:"numeric", hour:"numeric", minute:"2-digit" })}
             </p>
             <p style={{ margin:"6px 0 0", fontSize:12.5, color:C.black, whiteSpace:"pre-wrap", lineHeight:1.55 }}>{pr.details}</p>
-            <input value={note[pr.booking_id] || ""} onChange={e => setNote(n => ({ ...n, [pr.booking_id]: e.target.value }))}
-              placeholder="Note to host and vendor (optional)"
+            <input value={note[pr.id] || ""} onChange={e => setNote(n => ({ ...n, [pr.id]: e.target.value }))}
+              placeholder="What PLUJ did, for the record and the host (optional)"
               style={{ width:"100%", height:34, marginTop:8, borderRadius:8, border:`1px solid ${C.border}`, padding:"0 9px",
                        fontSize:12, boxSizing:"border-box" }} />
             <div style={{ display:"flex", gap:6, flexWrap:"wrap", marginTop:8 }}>
-              <button className="btn" disabled={!!busy} style={sbtn(C.green, "#fff")}
-                onClick={() => window.confirm("Close this report and release everything still locked to the vendor now?")
-                  && act("pr" + pr.id, () => paymentsCall("admin_release", { booking_id: pr.booking_id, note: note[pr.booking_id] }),
-                         r => `Released ${fmtUSD(r.sent_cents || 0)} to the vendor.`)}>
-                Release to vendor
-              </button>
-              <button className="btn" disabled={!!busy} style={sbtn("#B91C1C", "#fff")}
-                onClick={() => window.confirm("Refund everything the host paid, from the vendor's Stripe balance, and cancel the booking's releases?\n\nPLUJ's service fees are not returned.")
-                  && act("pr" + pr.id, () => paymentsCall("admin_refund", { booking_id: pr.booking_id, note: note[pr.booking_id] }),
-                         r => `Refunded ${fmtUSD(r.refunded_cents || 0)} to the host.`)}>
-                Refund host in full
-              </button>
-              <button className="btn" disabled={!!busy} style={sbtn("#fff", C.midGray, C.border)}
-                onClick={() => window.confirm("Dismiss this report? The locked money is released on its normal dates.")
-                  && act("pr" + pr.id, () => paymentsCall("admin_dismiss", { problem_id: pr.id, note: note[pr.booking_id] }), "Report dismissed.")}>
-                Dismiss
+              <button className="btn" disabled={!!busy} style={sbtn("#fff", C.black, C.border)}
+                onClick={() => window.confirm("Close this report? The host is told it was reviewed.")
+                  && act("pr" + pr.id, () => paymentsCall("admin_close", { problem_id: pr.id, note: note[pr.id] }), "Report closed.")}>
+                Close report
               </button>
             </div>
           </div>
@@ -677,11 +804,10 @@ function AdminPayments({ onChanged }) {
       {(data.plans || []).map(plan => {
         const m = planMoney(plan);
         const b = plan.booking_requests || {};
-        const label = plan.status === "on_hold" ? ["Frozen", "#FEF2F2", "#B91C1C"]
-          : plan.status === "released" ? ["Fully released", C.greenSoft, C.green]
-          : plan.status === "cancelled" ? [plan.refund_state === "failed" ? "Cancelled · refund FAILED" : "Cancelled", "#F3F4F6", C.midGray]
-          : m.collected === 0 ? ["Awaiting payment", "#FFF7ED", "#C2410C"]
-          : plan.host_approved_at ? ["Host released", C.greenSoft, C.green] : ["Locked", "#EFF6FF", "#1D4ED8"];
+        const label = plan.status === "cancelled" ? [plan.refund_state === "failed" ? "Cancelled · refund FAILED" : "Cancelled", "#F3F4F6", C.midGray]
+          : m.due === 0 ? ["Paid in full", C.greenSoft, C.green]
+          : m.collected === 0 ? ["Down payment due", "#FFF7ED", "#C2410C"]
+          : ["Rest due", "#EFF6FF", "#1D4ED8"];
         return (
           <div key={plan.booking_id} style={card}>
             <div style={{ display:"flex", justifyContent:"space-between", gap:8, alignItems:"flex-start" }}>
@@ -697,60 +823,42 @@ function AdminPayments({ onChanged }) {
               </span>
             </div>
             <p style={{ margin:"6px 0 0", fontSize:11.5, color:C.black }}>
-              Total {fmtUSD(plan.total_cents)} · paid {fmtUSD(m.collected)} · locked {fmtUSD(m.locked)} ·
-              released {fmtUSD(m.released)} · PLUJ service fees {fmtUSD(m.plujFees)}{m.refunded ? ` · refunded ${fmtUSD(m.refunded)}` : ""}
+              Total {fmtUSD(plan.total_cents)} · sent to the vendor {fmtUSD(m.collected)} · still to be sent by the host {fmtUSD(m.due)} ·
+              PLUJ fees {fmtUSD(m.plujFees)}{m.refunded ? ` · refunded ${fmtUSD(m.refunded)}` : ""}
             </p>
             <p style={{ margin:"2px 0 0", fontSize:11, color:C.midGray }}>
-              {m.pays.map(p => `${KIND_SHORT[p.kind]} ${p.status}`).join(" · ")}
-              {" · last part auto-released "}{new Date(plan.release_at).toLocaleDateString("en-US", { month:"short", day:"numeric" })}
+              {m.pays.map(p => `${KIND_SHORT[p.kind] || p.kind} ${p.status}`).join(" · ")}
             </p>
-            {plan.hold_reason && plan.status === "on_hold" && <p style={{ margin:"2px 0 0", fontSize:11, color:"#B91C1C" }}>Frozen: {plan.hold_reason}</p>}
             {plan.last_error && <p style={{ margin:"2px 0 0", fontSize:11, color:"#B45309" }}>Last issue: {plan.last_error}</p>}
-            {(plan.status !== "released" || m.collected - m.refunded > 0) && (
+            {(m.collected - m.refunded > 0 || plan.refund_state === "failed") && (
               <div style={{ display:"flex", gap:6, flexWrap:"wrap", marginTop:8, alignItems:"center" }}>
-                {plan.status === "active" && (
-                  <button className="btn" disabled={!!busy} style={sbtn("#fff", "#B91C1C", "#FCA5A5")}
-                    onClick={() => act("h" + plan.booking_id, () => paymentsCall("admin_hold", { booking_id: plan.booking_id, hold: true, reason: "Frozen by PLUJ" }), "Frozen.")}>
-                    Freeze
-                  </button>
-                )}
-                {plan.status === "on_hold" && !openProblems.some(p => p.booking_id === plan.booking_id) && (
-                  <button className="btn" disabled={!!busy} style={sbtn("#fff", C.black, C.border)}
-                    onClick={() => act("h" + plan.booking_id, () => paymentsCall("admin_hold", { booking_id: plan.booking_id, hold: false }), "Unfrozen.")}>
-                    Unfreeze
-                  </button>
-                )}
-                {m.locked > 0 && plan.status !== "cancelled" && (
-                  <button className="btn" disabled={!!busy} style={sbtn(C.green, "#fff")}
-                    onClick={() => window.confirm("Release everything still locked to the vendor now?")
-                      && act("r" + plan.booking_id, () => paymentsCall("admin_release", { booking_id: plan.booking_id }),
-                             r => `Released ${fmtUSD(r.sent_cents || 0)} to the vendor.`)}>
-                    Release now
-                  </button>
-                )}
                 {m.collected - m.refunded > 0 && (
                   <>
                     <input type="number" min="0" step="0.01" placeholder="$ amount"
                       value={amt[plan.booking_id] || ""} onChange={e => setAmt(a => ({ ...a, [plan.booking_id]: e.target.value }))}
                       style={{ width:92, height:30, borderRadius:8, border:`1px solid ${C.border}`, padding:"0 7px", fontSize:12 }} />
+                    <input value={note[plan.booking_id] || ""} onChange={e => setNote(n => ({ ...n, [plan.booking_id]: e.target.value }))}
+                      placeholder="Why: the vendor's written OK, or the payment error"
+                      style={{ flex:"1 1 200px", height:30, borderRadius:8, border:`1px solid ${C.border}`, padding:"0 7px", fontSize:12 }} />
                     <button className="btn" disabled={!!busy} style={sbtn("#FEF2F2", "#B91C1C", "#FCA5A5")}
                       onClick={() => {
                         const dollars = Number(amt[plan.booking_id]);
                         const cents = amt[plan.booking_id] ? Math.round(dollars * 100) : null;
                         if (cents !== null && !(cents > 0)) { setErr("Enter a refund amount, or leave it empty to refund everything."); return; }
+                        if (!String(note[plan.booking_id] || "").trim()) { setErr("Say why: PLUJ refunds only on the vendor's written instruction or to fix a payment error."); return; }
                         if (!window.confirm((cents ? `Refund ${fmtUSD(cents)} to the host` : "Refund everything the host paid")
-                          + " from the vendor's Stripe balance?\n\nPLUJ's service fees are not returned.")) return;
-                        act("f" + plan.booking_id, () => paymentsCall("admin_refund", { booking_id: plan.booking_id, amount_cents: cents }),
+                          + " from the vendor's Stripe account?\n\nOnly on the vendor's written instruction, or to correct a payment error. PLUJ's fees are not returned.")) return;
+                        act("f" + plan.booking_id, () => paymentsCall("admin_refund", { booking_id: plan.booking_id, amount_cents: cents, note: note[plan.booking_id] }),
                             r => `Refunded ${fmtUSD(r.refunded_cents || 0)}.`);
                       }}>
                       Refund
                     </button>
                   </>
                 )}
-                {(plan.last_error || plan.refund_state === "failed") && (
+                {plan.refund_state === "failed" && (
                   <button className="btn" disabled={!!busy} style={sbtn("#fff", C.black, C.border)}
                     onClick={() => act("t" + plan.booking_id, () => paymentsCall("admin_retry", { booking_id: plan.booking_id }), "Retried.")}>
-                    Retry
+                    Retry refund
                   </button>
                 )}
               </div>

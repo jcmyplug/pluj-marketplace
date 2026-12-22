@@ -116,4 +116,27 @@ describe("cancellation policies", () => {
     for (const c of chk) expect(c).toEqual(ids);
     for (const id of ids) expect(src.includes(`${id}:`), id).toBe(true);
   });
+
+  /* 21 Dec 2026: when the rest is due, per listing. */
+  it("the app and the database allow the same 'rest is due' choices", () => {
+    const src = read("src/PlujMarketplace.jsx");
+    const ids = JSON.parse(src.match(/export const BALANCE_DUE_IDS = (\[[^\]]+\])/)[1]);
+    const sql = read("sql/2026-12-21-host-approved-payments.sql");
+    const chk = [...sql.matchAll(/balance_due in \(([^)]+)\)/g)].map((m) => m[1].split(",").map((x) => x.trim().replace(/'/g, "")));
+    expect(chk.length).toBe(2);
+    for (const c of chk) expect(c).toEqual(ids);
+  });
+});
+
+/* Counsel, 21 Dec 2026: PLUJ must not hold, freeze, schedule or release
+   booking money. Nothing on the legal pages may say it does. */
+describe("PLUJ never holds or releases booking money", () => {
+  it("the legal pages don't describe holds, freezes or payout schedules", () => {
+    const src = read("src/PlujMarketplace.jsx");
+    const legal = src.slice(src.indexOf("const LEGAL_SUMMARY = {"), src.indexOf("export function TermsUpdateScreen"));
+    for (const bad of ["is frozen", "are frozen", "stays locked", "locked in", "Payout schedule", "released in parts",
+                       "out of your payouts", "PLUJ instructs the Payment Processor"]) {
+      expect(legal.includes(bad), bad).toBe(false);
+    }
+  });
 });

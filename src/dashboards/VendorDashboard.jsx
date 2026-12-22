@@ -64,6 +64,8 @@ import {
   getLegalMissing,
   CANCEL_POLICIES,
   CANCEL_POLICY_IDS,
+  paymentTermsOf,
+  paymentTermsText,
   EVENT_TYPES,
   fetchRecaps,
   vendorNames,
@@ -413,7 +415,8 @@ function ServicesManager({ vendorId, onOpenBusiness, legalKey }) {
 
   const blank = { category:"food", subcategory:"", subcategories:[], name:"", service_type:"", description:"",
                   price_value:"", duration_hours:"", extra_hour_price:"", capacity_min:"", capacity_max:"", photos:[], packages:[], active:true, offsite:false, travel_miles:"", service_areas:"", addons:[], avail_days:[], avail_blocks:[], max_per_day:1, gap_hours:2, simultaneous:false, min_notice_hours:0,
-                  instant_book:false, instant_terms_accepted_at:null, instant_tick:false, cancel_policy:"standard" };
+                  instant_book:false, instant_terms_accepted_at:null, instant_tick:false, cancel_policy:"standard",
+                  deposit_percent:30, balance_due:"days_before", balance_due_days:7 };
 
   async function load() {
     setLoading(true);
@@ -454,6 +457,9 @@ function ServicesManager({ vendorId, onOpenBusiness, legalKey }) {
       instant_terms_accepted_at: s.instant_terms_accepted_at || null,
       instant_tick: !!s.instant_terms_accepted_at,
       cancel_policy: CANCEL_POLICIES[s.cancel_policy] ? s.cancel_policy : "standard",
+      deposit_percent: paymentTermsOf(s).depositPct,
+      balance_due: paymentTermsOf(s).balanceDue,
+      balance_due_days: paymentTermsOf(s).balanceDueDays,
       name: s.name || "",
       service_type: s.service_type || "",
       description: s.description || "",
@@ -1066,9 +1072,10 @@ function ServicesManager({ vendorId, onOpenBusiness, legalKey }) {
           <div style={{ marginTop:12, background:"#F9FAFB", border:`1px solid ${C.border}`, borderRadius:11, padding:"12px 14px" }}>
             <p style={{ margin:0, fontSize:12.5, fontWeight:800 }}>Cancellation policy</p>
             <p style={{ margin:"3px 0 9px", fontSize:11, color:C.midGray, lineHeight:1.5 }}>
-              Hosts see it before they book. It decides what a host gets back, after fees, if they cancel a booking
-              paid through PLUJ, and it is the policy between you for bookings paid outside PLUJ. If you cancel, the
-              host always gets everything back. Changing it later doesn't change bookings already made.
+              Hosts see it before they book. If a host cancels, it decides what share of the price they get back out of
+              what they've paid you, less the card fee and PLUJ's fees; payments they haven't made are never charged. It
+              is also the policy between you for bookings paid outside PLUJ. If you cancel, the host always gets everything
+              back. Changing it later doesn't change bookings already made.
             </p>
             <div role="radiogroup" aria-label="Cancellation policy" style={{ display:"flex", flexDirection:"column", gap:6 }}>
               {CANCEL_POLICY_IDS.map(id => {
@@ -1086,6 +1093,51 @@ function ServicesManager({ vendorId, onOpenBusiness, legalKey }) {
                 );
               })}
             </div>
+          </div>
+
+          {/* Payment terms (21 Dec 2026): the down payment and when the rest is
+              due. The host approves and sends each payment; PLUJ never holds it. */}
+          <div style={{ marginTop:12, background:"#F9FAFB", border:`1px solid ${C.border}`, borderRadius:11, padding:"12px 14px" }}>
+            <p style={{ margin:0, fontSize:12.5, fontWeight:800 }}>Payment terms</p>
+            <p style={{ margin:"3px 0 9px", fontSize:11, color:C.midGray, lineHeight:1.5 }}>
+              Ask for a down payment if you need one to hold the date or buy materials. Hosts see your terms before they
+              book, and they approve and send each payment themselves, straight to your Stripe account. Changing them later
+              doesn't change bookings already made.
+            </p>
+            <div style={{ display:"flex", gap:10, flexWrap:"wrap", alignItems:"flex-end" }}>
+              <label style={{ display:"flex", flexDirection:"column", gap:3, fontSize:11, fontWeight:700, color:C.midGray }}>
+                Down payment (% of the price)
+                <select value={String(editing.deposit_percent ?? 30)}
+                  onChange={e => setField("deposit_percent", parseInt(e.target.value, 10))}
+                  style={{ height:36, borderRadius:8, border:`1px solid ${C.border}`, fontSize:13, padding:"0 8px", background:"#fff" }}>
+                  {[0, 10, 20, 25, 30, 40, 50, 60, 70, 75, 80, 90, 100].map(n => (
+                    <option key={n} value={String(n)}>{n === 0 ? "No down payment" : n === 100 ? "100% (paid in full upfront)" : `${n}%`}</option>
+                  ))}
+                </select>
+              </label>
+              {Number(editing.deposit_percent ?? 30) < 100 && (
+                <label style={{ display:"flex", flexDirection:"column", gap:3, fontSize:11, fontWeight:700, color:C.midGray }}>
+                  The rest is due
+                  <select value={editing.balance_due || "days_before"} onChange={e => setField("balance_due", e.target.value)}
+                    style={{ height:36, borderRadius:8, border:`1px solid ${C.border}`, fontSize:13, padding:"0 8px", background:"#fff" }}>
+                    <option value="days_before">Days before the event</option>
+                    <option value="event_day">On the event day</option>
+                    <option value="after_event">After the event</option>
+                  </select>
+                </label>
+              )}
+              {Number(editing.deposit_percent ?? 30) < 100 && (editing.balance_due || "days_before") === "days_before" && (
+                <label style={{ display:"flex", flexDirection:"column", gap:3, fontSize:11, fontWeight:700, color:C.midGray }}>
+                  Days before
+                  <input type="number" min="1" max="365" inputMode="numeric" value={editing.balance_due_days ?? 7}
+                    onChange={e => setField("balance_due_days", e.target.value === "" ? "" : Math.min(365, Math.max(1, parseInt(e.target.value, 10) || 1)))}
+                    style={{ width:80, height:36, borderRadius:8, border:`1px solid ${C.border}`, fontSize:13, padding:"0 8px", boxSizing:"border-box" }} />
+                </label>
+              )}
+            </div>
+            <p style={{ margin:"8px 0 0", fontSize:11, color:C.black, lineHeight:1.5 }}>
+              Hosts will see: {paymentTermsText(editing.deposit_percent ?? 30, editing.balance_due || "days_before", editing.balance_due_days || 7)}
+            </p>
           </div>
 
           {/* Instant booking: hosts book open dates without waiting for a reply. */}
@@ -1705,7 +1757,7 @@ function VendorDashboard({ user, onLogout }) {
             <div style={{ background:"#fff", border:`1px solid ${C.border}`, borderRadius:14, padding:"16px 18px" }}>
               <h3 style={{ margin:"0 0 4px", fontSize:14, fontWeight:800 }}>Booking requests</h3>
               <p style={{ margin:"0 0 12px", fontSize:12, color:C.midGray }}>
-                You decide every booking — a request is only confirmed when you approve it.
+                You decide every request — it's only confirmed when you approve it, unless you switch on instant booking for a listing.
               </p>
               <div style={{ display:"flex", gap:6, marginBottom:14, background:"#F3F4F6", borderRadius:10, padding:3, maxWidth:280 }}>
                 {[["list","☰ List"],["calendar","📅 Calendar"]].map(([v,l]) => (

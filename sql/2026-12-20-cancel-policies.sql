@@ -3,10 +3,9 @@
 --      set policies (one schedule did not fit venues booked a year ahead).
 --      The policy is copied onto each booking when it is made and never
 --      changes on that booking afterwards.
---   2. Nothing is paid out to a vendor before the event, so when a vendor
---      cancels, the host's full refund is always still in the vendor's Stripe
---      balance. The first part now waits until noon the day after the event,
---      with the second.
+--   (2. "Nothing paid out before the event" was replaced on 21 Dec 2026:
+--      PLUJ no longer holds or schedules payouts at all; see
+--      2026-12-21-host-approved-payments.sql.)
 -- Refund windows never overlap ("more than 7 days", "at least 48 hours").
 
 alter table public.vendor_services
@@ -71,18 +70,6 @@ drop trigger if exists trg_booking_cancel_policy on public.booking_requests;
 create trigger trg_booking_cancel_policy before insert or update of cancel_policy on public.booking_requests
   for each row execute function public.booking_cancel_policy_snapshot();
 
-/* Payouts: nothing before the event; refunds: the booking's policy. */
-do $$
-declare
-  d text := pg_get_functiondef('public.payments_on_booking_change'::regproc);
-  first_line text := 'ret_at := greatest(public.booking_starts_at(new.event_date, new.start_time) - interval ''7 days'', now());  -- first part: a week before';
-  fin_line   text := 'fin_at := public.booking_release_at(new.event_date, new.end_date);';
-  chain text := E'if hrs is null or hrs > 168 then pct := 100;\n      elsif hrs > 120 then pct := 70;\n      elsif hrs > 72 then pct := 50;\n      elsif hrs >= 48 then pct := 25;\n      else pct := 0;\n      end if;';
-begin
-  if position(first_line in d) = 0 then raise exception 'payments_on_booking_change: first-part line not found'; end if;
-  if position(chain in d) = 0 then raise exception 'payments_on_booking_change: refund schedule not found'; end if;
-  d := replace(d, first_line, 'ret_at := null;  -- set below: nothing is released before the event (20 Dec 2026)');
-  d := replace(d, fin_line, fin_line || E'\n    ret_at := ev_at;  -- first part waits for the day after the event, with the second');
-  d := replace(d, chain, 'pct := public.cancel_refund_percent(new.cancel_policy, hrs);  -- the policy recorded with this booking');
-  execute d;
-end $$;
+/* The payment function that uses cancel_refund_percent is in
+   2026-12-21-host-approved-payments.sql (counsel's second review), which
+   replaces payments_on_booking_change whole. Apply this file first. */
