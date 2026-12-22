@@ -204,6 +204,10 @@ test("Terms: counsel's 21 Dec wording, and PLUJ never holds or releases money (E
   const modal = page.locator(".modal-overlay").last();
   await expect(modal).toContainText("Before starting arbitration or any legal proceeding against PLUJ, you agree to contact us at info@pluj.us");
   await expect(modal).toContainText("you do not need to contact PLUJ before bringing a claim against another user");
+  /* 22 Dec 2026: hosts are asked to report and review; PLUJ isn't responsible for helping. */
+  await expect(modal).toContainText("PLUJ is not a party and is not responsible for helping");
+  await expect(modal).toContainText("we ask the host to tell PLUJ about it");
+  await expect(modal).toContainText("Telling PLUJ is not required before bringing a claim against the other user");
   await expect(modal).toContainText("they are handled under the terms of this section.");
   await expect(modal).toContainText("you may choose to bring it in court according to applicable law.");
   await expect(modal).toContainText("claims for injunctive relief and sexual assault and/or sexual harassment claims");
