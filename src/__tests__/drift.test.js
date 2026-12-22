@@ -102,3 +102,56 @@ describe("legal pages in Spanish", () => {
     for (const h of set) expect(src.includes(`    [${JSON.stringify(h)}, `), h).toBe(true);
   });
 });
+
+/* The four cancellation policies (20 Dec 2026) exist in three places: the
+   app (CANCEL_POLICIES), the database check constraints and refund function,
+   and the Cancellations and refunds page. */
+describe("cancellation policies", () => {
+  it("the app and the database list the same policies", () => {
+    const src = read("src/PlujMarketplace.jsx");
+    const ids = JSON.parse(src.match(/export const CANCEL_POLICY_IDS = (\[[^\]]+\])/)[1]);
+    const sql = read("sql/2026-12-20-cancel-policies.sql");
+    const chk = [...sql.matchAll(/check \(cancel_policy in \(([^)]+)\)\)/g)].map((m) => m[1].split(",").map((x) => x.trim().replace(/'/g, "")));
+    expect(chk.length).toBe(2);
+    for (const c of chk) expect(c).toEqual(ids);
+    for (const id of ids) expect(src.includes(`${id}:`), id).toBe(true);
+  });
+
+  /* 21 Dec 2026: when the rest is due, per listing. */
+  it("the app and the database allow the same 'rest is due' choices", () => {
+    const src = read("src/PlujMarketplace.jsx");
+    const ids = JSON.parse(src.match(/export const BALANCE_DUE_IDS = (\[[^\]]+\])/)[1]);
+    const sql = read("sql/2026-12-21-host-approved-payments.sql");
+    const chk = [...sql.matchAll(/balance_due in \(([^)]+)\)/g)].map((m) => m[1].split(",").map((x) => x.trim().replace(/'/g, "")));
+    expect(chk.length).toBe(2);
+    for (const c of chk) expect(c).toEqual(ids);
+  });
+});
+
+/* Counsel, 21 Dec 2026: PLUJ must not hold, freeze, schedule or release
+   booking money. Nothing on the legal pages may say it does. */
+describe("PLUJ is a directory, not a party to the deal", () => {
+  /* Owner, 22 Dec 2026: no wording may make PLUJ responsible for a booking,
+     a payment or the contract between host and vendor. */
+  it("the legal pages, home page and booking screens promise nothing about a booking", () => {
+    const files = ["src/PlujMarketplace.jsx", "src/dashboards/VendorDashboard.jsx"].map(read).join("\n");
+    for (const bad of ["PLUJ will work to", "PLUJ will also work to", "We'll work to send you other pros", "We work to send you other pros",
+                       "commitments to hosts", "PLUJ reviews every report", "part of the agreement between PLUJ, the host and the vendor",
+                       "chargebacks, account suspension", "PLUJ only confirms instantly", "real people at PLUJ help"]) {
+      expect(files.includes(bad), bad).toBe(false);
+    }
+  });
+});
+
+describe("PLUJ never holds or releases booking money", () => {
+  it("the legal pages don't describe holds, freezes or payout schedules", () => {
+    const src = read("src/PlujMarketplace.jsx");
+    const legal = src.slice(src.indexOf("const LEGAL_SUMMARY = {"), src.indexOf("export function TermsUpdateScreen"));
+    for (const bad of ["is frozen", "are frozen", "stays locked", "locked in", "Payout schedule", "released in parts",
+                       "out of your payouts", "PLUJ instructs the Payment Processor",
+                       /* his "remaining payment" for "rest", and no required contact with PLUJ between users */
+                       "the rest is due", "then the rest", "Contact the vendor first, and let us know"]) {
+      expect(legal.includes(bad), bad).toBe(false);
+    }
+  });
+});

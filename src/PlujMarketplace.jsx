@@ -2505,7 +2505,7 @@ const CONTACT_FALLBACK = Object.freeze({
 });
 let _platformSettings = { ...CONTACT_FALLBACK };
 
-async function loadPlatformSettings() {
+export async function loadPlatformSettings() {
   if (IS_PREVIEW) return _platformSettings;
   try {
     const { data } = await sb.from("platform_settings").select("key, value").get();
@@ -2905,6 +2905,8 @@ export async function saveService(vendorId, svc) {
     simultaneous: svc.simultaneous === true,
     instant_book: svc.instant_book === true,
     instant_terms_accepted_at: svc.instant_book === true ? (svc.instant_terms_accepted_at || new Date().toISOString()) : (svc.instant_terms_accepted_at || null),
+    cancel_policy: CANCEL_POLICIES[svc.cancel_policy] ? svc.cancel_policy : "standard",
+    ...paymentTermsRow(svc),
     schedule:     composeSchedule(svc.avail_days || [], svc.avail_blocks || []) || null,
     updated_at:   new Date().toISOString(),
   };
@@ -3122,6 +3124,9 @@ function dbServiceToCard(s, v) {
     tags:        (v.service_areas ? [v.service_areas] : []).concat(s.capacity || v.capacity ? [s.capacity || v.capacity] : []),
     /* Instant booking: confirmed on the spot for open dates 3+ days away. */
     instant:     s.instant_book === true,
+    cancelPolicy: s.cancel_policy || "standard",
+    ...paymentTermsOf(s),
+    notice:      v.public_notice || null,
     /* Trust badges from vendor_public: what PLUJ checked by hand. */
     langs:       Array.isArray(v.languages) ? v.languages : ["en"],
     insured:     v.coi_checked === true,
@@ -3400,15 +3405,15 @@ export async function getVendorApplication(vendorId) {
   };
 }
 
-/* ── Payments (Stripe; paid in full, locked in the vendor's Stripe balance) ──
-   Server side: supabase/functions/payments* and sql/2026-10-07-payments.sql
-   (section 13). The host pays everything when the vendor confirms; PLUJ
-   releases it to the vendor's bank in three parts (a week before, the day
-   after, when the host approves; 30/50/20, or 30/20/50 and 30/40/30 for a
-   vendor's first two bookings). A problem report
-   freezes what isn't released. PLUJ never holds booking money; it only
-   collects its service fees. Everything here is hidden while
-   platform_settings.payments_enabled is not 'true'. */
+/* ── Payments (Stripe; the host approves each payment) ──────────────────────
+   Server side: supabase/functions/payments* and
+   sql/2026-12-21-host-approved-payments.sql. Since counsel's second review
+   (21 Dec 2026) PLUJ never holds, freezes, schedules or releases booking
+   money. Each listing sets a down payment and when the remaining payment is due; the host
+   is charged only when they approve a payment, and it goes through Stripe
+   straight to the vendor's own Stripe account. PLUJ only collects its fees
+   (each with an on/off switch in Admin → Payments). Everything here is
+   hidden while platform_settings.payments_enabled is not 'true'. */
 export function paymentsOn() {
   return String(_platformSettings.payments_enabled) === "true";
 }
@@ -3416,25 +3421,21 @@ export function paymentsOn() {
 /* ── One price ────────────────────────────────────────────────────────────
    Every price a host sees already includes PLUJ's host service fee, so the
    amount on a card is the amount charged; nothing is added at checkout.
-   The fee is 1% after the host's first 3 months (platform_settings), and
-   only while online payment is on. Signed-out visitors see the price with
-   the fee, so a new host's price can only be lower, never higher.
-   The payments edge function charges the same: round(base × pct) on the
-   booking's whole base (_shared/payments.ts prepareCharge). */
+   PLUJ's two fees (21 Dec 2026) each have an on/off switch and a percentage
+   in platform_settings, set in Admin → Payments: host_fee_on / host_fee_percent
+   (added to the host's price) and vendor_fee_on / vendor_fee_percent (taken
+   from the vendor's payment). Only while online payment is on. The payments
+   edge function charges the same: round(base × pct) on the booking's whole
+   base (_shared/payments.ts prepareCharge). */
 let _priceViewer = null;
 export function setPriceViewer(user) { _priceViewer = user || null; }
-export function hostFeePct(user = _priceViewer) {
-  if (!paymentsOn()) return 0;
-  const pct    = Number(_platformSettings.host_service_fee_after_intro_percent ?? 1) || 0;
-  const months = Number(_platformSettings.host_service_fee_intro_months ?? 3) || 0;
-  if (user && user.type === "vendor") return pct;
-  if (user && user.createdAt) {
-    const until = new Date(user.createdAt);
-    until.setMonth(until.getMonth() + months);
-    if (Date.now() < until.getTime()) return 0;
-  }
-  return pct;
+function feeSetting(on, pct) {
+  if (!paymentsOn() || String(_platformSettings[on]) !== "true") return 0;
+  const n = Number(_platformSettings[pct]);
+  return Number.isFinite(n) && n > 0 && n <= 30 ? n : 0;
 }
+export function hostFeePct(user = _priceViewer) { return feeSetting("host_fee_on", "host_fee_percent"); }
+export function vendorFeePct() { return feeSetting("vendor_fee_on", "vendor_fee_percent"); }
 /* Base price (dollars) → what the host pays (dollars, to the cent). */
 export function allIn(amount, user) {
   const n = Number(amount);
@@ -3484,7 +3485,7 @@ export async function getBookingPaymentInfo(bookingId) {
   ]);
   const p = Array.isArray(plan.data) ? plan.data[0] : null;
   if (!p) return null;
-  const order = { retainer: 0, event_day: 1, final: 2 };
+  const order = { deposit: 0, balance: 1, retainer: 2, event_day: 3, final: 4 };
   return {
     plan: p,
     payments: [...(p.booking_payments || [])].sort((a, b) => order[a.kind] - order[b.kind]),
@@ -3500,7 +3501,9 @@ export async function paymentsRpc(fn, args) {
   return { ok: true, data };
 }
 
-/* Admin → Payments: every plan with its payments and booking, open problems. */
+/* Admin → Payments: every plan with its payments and booking, problem
+   reports, and the bookings those reports are about (a report doesn't need
+   payments on the booking). */
 export async function adminLoadPayments() {
   const [plans, problems] = await Promise.all([
     sb.from("booking_payment_plans")
@@ -3508,7 +3511,24 @@ export async function adminLoadPayments() {
       .order("created_at", { ascending: false }).limit(200).get(),
     sb.from("booking_problems").select("*").order("created_at", { ascending: false }).limit(200).get(),
   ]);
-  return { plans: plans.data || [], problems: problems.data || [] };
+  const ids = [...new Set((problems.data || []).map(p => p.booking_id).filter(Boolean))];
+  const bookings = {};
+  if (ids.length) {
+    const { data } = await sb.from("booking_requests").select("id, service_name, event_date, status, user_id, vendor_id")
+      .in("id", ids).get();
+    (data || []).forEach(b => { bookings[b.id] = b; });
+  }
+  return { plans: plans.data || [], problems: problems.data || [], bookings };
+}
+
+/* Admin: change one public platform setting (PLUJ's fee switches and rates). */
+export async function setPlatformSetting(key, value) {
+  const { data, error } = await sb.from("platform_settings").eq("key", key).update({ value: String(value) });
+  if (error || (Array.isArray(data) && data.length === 0)) {
+    return { error: (error && error.message) || "Couldn't change the setting (admin only)." };
+  }
+  _platformSettings[key] = String(value);
+  return { ok: true };
 }
 
 export async function setPaymentsEnabled(on) {
@@ -3716,6 +3736,8 @@ async function getVendorRequests(vendorId) {
     packageName: r.package_name, packagePrice: r.package_price,
     addons: Array.isArray(r.addons) ? r.addons : [], addonsTotal: Number(r.addons_total) || 0,
     cancelledBy: r.cancelled_by || null,
+    cancelPolicy: r.cancel_policy || "standard",
+    ...paymentTermsOf(r),
     status: r.status, note: r.vendor_note,
     createdAt: new Date(r.created_at).getTime(),
     respondedAt: r.responded_at ? new Date(r.responded_at).getTime() : null,
@@ -3768,6 +3790,8 @@ async function getUserRequests(userId) {
     packageName: r.package_name, packagePrice: r.package_price,
     addons: Array.isArray(r.addons) ? r.addons : [], addonsTotal: Number(r.addons_total) || 0,
     cancelledBy: r.cancelled_by || null,
+    cancelPolicy: r.cancel_policy || "standard",
+    ...paymentTermsOf(r),
     status: r.status, note: r.vendor_note,
     createdAt: new Date(r.created_at).getTime(),
     respondedAt: r.responded_at ? new Date(r.responded_at).getTime() : null,
@@ -5865,9 +5889,9 @@ function AuthModal({ onClose, onAuth, initialTab = "login", initialRole }) {
                     I accept the Cancellations and refunds policy
                   </span>
                   <span style={{ display:"block", fontSize:11.5, color:C.midGray, lineHeight:1.6 }}>
-                    For bookings paid through PLUJ: fees are kept and the rest is refunded on a sliding scale, 100% more
-                    than 7 days before the event down to 25% from 48 hours to 3 days before, and paid bookings can't be
-                    cancelled within 48 hours. If a pro cancels, the host is owed everything back. Full details:{" "}
+                    Each listing has a cancellation policy chosen by the pro (Flexible, Standard, Strict or Non-refundable),
+                    shown before you book and saved with the booking. Fees are kept, paid bookings can't be cancelled
+                    within 48 hours, and if a pro cancels, the host gets everything back. Full details:{" "}
                     <LinkTo doc="Cancellations and refunds" label="Cancellations and refunds" />.
                   </span>
                 </span>
@@ -6365,12 +6389,13 @@ function RequestDetailModal({ req, user, onClose, onUpdate, onCancel }) {
           )}
           {req.status === "cancelled" && (
             req.cancelledBy === "vendor" && user.type !== "vendor" ? (
-              /* PLUJ's commitment: if a pro cancels, PLUJ works to send other pros
-                 at no extra cost (counsel, Dec 2026: not a guarantee). */
+              /* If a pro cancels: the pro owes the host what was paid, and PLUJ
+                 may send other pros at no extra cost. Owner, 22 Dec 2026: PLUJ
+                 works like a directory and promises nothing about the booking. */
               <div style={{ border:"1.5px solid rgba(30,64,255,0.35)", background:"#F4F7FF", borderRadius:20, padding:"12px 14px", marginBottom:14 }}>
-                <p style={{ margin:0, fontSize:13.5, fontWeight:800, color:"#000" }}>{req.vendorName || "The vendor"} cancelled. We'll work to send you other pros.</p>
+                <p style={{ margin:0, fontSize:13.5, fontWeight:800, color:"#000" }}>{req.vendorName || "The vendor"} cancelled. You can book another pro.</p>
                 <p style={{ margin:"4px 0 10px", fontSize:12.5, color:"#333", lineHeight:1.5 }}>
-                  If you paid through PLUJ, you're owed every dollar back to your card. At no extra cost, PLUJ will also work to send you a list of other pros who are free on your date. You can look now:
+                  If you paid through PLUJ, you get every dollar back to your card, refunded from the vendor's Stripe account. PLUJ may also send you a list of other pros who are free on your date. You can look now:
                 </p>
                 <button className="btn" onClick={() => {
                     window.dispatchEvent(new CustomEvent("pluj:find-replacement", { detail: {
@@ -6660,8 +6685,11 @@ function RequestDetailModal({ req, user, onClose, onUpdate, onCancel }) {
                   {paymentsOn()
                     ? (lateCancel
                         ? "Paid bookings can't be cancelled within 48 hours of the event. Message the vendor, or use Report a problem if something is wrong."
-                        : "If you cancel, the card fee and PLUJ's service fees are kept and the rest is refunded: 100% more than 7 days before the event, 70% more than 5 and up to 7 days, 50% more than 3 and up to 5 days, 25% from 48 hours up to 3 days. No cancellations within 48 hours. If the vendor cancels, you're owed everything you paid.")
-                    : "PLUJ holds no money for this booking. You can cancel it here; any deposit, refund or charge for cancelling is between you and the vendor, under the terms you agreed with them in writing. If the vendor cancels, PLUJ will work to send you a list of other pros."}
+                        : `This booking's cancellation policy is ${cancelPolicyOf(req.cancelPolicy).name}. If you cancel, the vendor keeps the share of the price it doesn't refund, out of what you've paid; anything beyond that comes back, less the card fee and PLUJ's fees. Payments you haven't made are never charged. No cancellations within 48 hours. If the vendor cancels, you get back everything you paid.`)
+                    : `PLUJ holds no money for this booking. You can cancel it here; its cancellation policy (${cancelPolicyOf(req.cancelPolicy).name}) applies between you and the vendor, who settles any refund or charge with you directly. If the vendor cancels, PLUJ may send you a list of other pros.`}
+                </p>
+                <p style={{ margin:"3px 0 0", fontSize:11, lineHeight:1.5, color: lateCancel ? "#7F1D1D" : C.midGray }}>
+                  {cancelPolicyOf(req.cancelPolicy).rule}
                 </p>
               </div>
             </div>
@@ -6677,9 +6705,9 @@ function RequestDetailModal({ req, user, onClose, onUpdate, onCancel }) {
             {canCancel && (
               <button onClick={() => {
                   const msg = paymentsOn() && isConfirmedStatus(req.status)
-                    ? `Cancel this confirmed booking?\n\nThe card fee and PLUJ's service fees are kept and the rest is refunded: 100% more than 7 days before the event, 70% more than 5 and up to 7 days, 50% more than 3 and up to 5 days, 25% from 48 hours up to 3 days. The vendor will be notified.`
+                    ? `Cancel this confirmed booking?\n\nIts cancellation policy is ${cancelPolicyOf(req.cancelPolicy).name}: ${cancelPolicyOf(req.cancelPolicy).rule} Payments you haven't made are never charged; on what you've paid, the card fee and PLUJ's fees aren't refunded. The vendor will be notified.`
                     : isConfirmedStatus(req.status)
-                      ? `Cancel this confirmed booking?\n\nPLUJ holds no money for this booking, so any deposit or refund is between you and the vendor, under the terms you agreed with them. The vendor will be notified immediately.`
+                      ? `Cancel this confirmed booking?\n\nPLUJ holds no money for this booking. Its cancellation policy (${cancelPolicyOf(req.cancelPolicy).name}) applies between you and the vendor, who settles any refund or charge with you directly. The vendor will be notified immediately.`
                       : `Withdraw this request?\n\nIt hasn't been confirmed yet, so there's no charge.`;
                   if (!window.confirm(msg)) return;
                   onCancel?.(req.id, { lateCancel });
@@ -6687,7 +6715,7 @@ function RequestDetailModal({ req, user, onClose, onUpdate, onCancel }) {
                 }} className="btn"
                 style={{ flex:1, padding:"10px 0", borderRadius:10, background:"#FEF2F2",
                          color:"#EF4444", border:"1px solid #FCA5A5", fontSize:13, fontWeight:600 }}>
-                {ico(lateCancel ? "✕ Cancel (fee applies)" : "✕ Cancel booking")}
+                {ico("✕ Cancel booking")}
               </button>
             )}
             {!canEdit && !canCancel && (
@@ -10571,7 +10599,7 @@ function CartPanel({ cart, onRemove, onUpdateItem, onClose, onSubmitRequests, us
                           marginTop:8, lineHeight:1.6 }}>
                 Requests go to each vendor individually. No payment is collected until
                 a vendor confirms your booking.
-                {paymentsOn() && " When a vendor confirms, you pay in full to secure the date. It stays locked and is released to the vendor in parts, the last part only when you approve it after the event (or 3 days after)."}
+                {paymentsOn() && " When a vendor confirms, you approve and send each payment yourself (the vendor's down payment, then the remaining payment), straight to the vendor through Stripe. PLUJ never holds it."}
               </p>
               {/* Host due diligence, as in the Terms ("Hosts: check vendors before
                   you book") and the box ticked at sign-up. */}
@@ -10749,6 +10777,12 @@ function RecommendationStrip({ recs, onAdd, onView, cart }) {
                   <p style={{ margin:"2px 0 0", fontSize:12.5, color:"#4B5260" }}>{cardPrice(v)}</p>
                 </div>
               </div>
+              {v.notice && (
+                <p title={v.notice} style={{ margin:"0 0 8px", fontSize:11, fontWeight:800, color:"#92400E", background:"#FFFBEB",
+                                             border:"1px solid #FCD34D", borderRadius:6, padding:"3px 8px" }}>
+                  {ico("⚠️ Notice from PLUJ: see the listing")}
+                </p>
+              )}
               <div style={{ display:"flex", gap:6 }}>
                 <button onClick={() => onView(v)} className="btn"
                   style={{ flex:1, minHeight:36, borderRadius:999, background:"#fff", border:"1.5px solid #1E40FF", fontSize:12.5, fontWeight:700, color:"#000" }}>
@@ -11181,7 +11215,7 @@ function HowItWorks() {
   const steps = [
     ["Choose your vendors", "Filter by date, place and guest count. Every listing shows its price, what's included and the days it works."],
     ["Book in one go", "Put the whole event in one cart. Instant-booking vendors confirm on the spot; the rest reply by your deadline."],
-    ["Enjoy the day", "Message your pros in one place, in English or Spanish. If anything goes wrong, real people at PLUJ help."],
+    ["Enjoy the day", "Message your pros in one place, in English or Spanish. If anything goes wrong, tell PLUJ and review honestly, so we can act."],
   ];
   return (
     <section style={{ padding:"40px 0 56px" }}>
@@ -11358,6 +11392,10 @@ function VendorProfile({ vendor, user, reviews, onBack, onAddReview, onVendorRep
     revCount:    vendor.revCount || 0,
     rating:      vendor.rating || 0,
     feat:        vendor.feat, instant: selService ? selService.instant_book === true : vendor.instant,
+    cancelPolicy: (selService && selService.cancel_policy) || vendor.cancelPolicy || "standard",
+    ...(selService ? paymentTermsOf(selService) : { depositPct: vendor.depositPct ?? 30, balanceDue: vendor.balanceDue || "days_before",
+                                                    balanceDueDays: vendor.balanceDueDays ?? 7 }),
+    notice:      (full && full.public_notice) || vendor.notice || null,
   };
 
   /* Gallery: ONLY the photos the vendor uploaded for THIS listing. Mixing in
@@ -12075,7 +12113,7 @@ function VendorProfile({ vendor, user, reviews, onBack, onAddReview, onVendorRep
             <p style={{ fontSize:11, color: paymentsOn() ? "#065F46" : C.lightGray, margin:"0 0 16px", fontWeight: paymentsOn() ? 700 : 400 }}>
               {paymentsOn()
                 ? (hostFeePct() > 0 ? "✓ One price: includes PLUJ's service fee. Nothing is added at checkout."
-                                    : "✓ One price: no service fee for your first 3 months. Nothing is added at checkout.")
+                                    : "✓ One price: no PLUJ service fee. Nothing is added at checkout.")
                 : "The vendor confirms the final price for your date and guest count."}
             </p>
 
@@ -12164,6 +12202,7 @@ function VendorProfile({ vendor, user, reviews, onBack, onAddReview, onVendorRep
               </div>
             ) : null}
 
+            <StaffNotice notice={disp.notice} style={{ marginBottom:10 }} />
             <button onClick={() => {
                 if (!user || user.type === "guest") { onRequireAuth?.(); return; }
                 if (user.blocked) { window.alert("Your account is blocked.\n\n" + (user.blockedReason || "Contact support for details.")); return; }
@@ -12190,6 +12229,11 @@ function VendorProfile({ vendor, user, reviews, onBack, onAddReview, onVendorRep
                   ? ico("⚡ Instant booking: open dates 3+ days away are confirmed right away, at this price. Otherwise it goes to the vendor as a request.")
                   : "You'll pick the date, time, and location next — no details needed here."}
             </p>
+            {/* Shown before booking, as the Cancellations and refunds page says. */}
+            <div style={{ margin:"8px 0 4px" }}><CancelPolicyNote policy={disp.cancelPolicy} /></div>
+            <div style={{ margin:"6px 0 4px" }}>
+              <PaymentTermsNote depositPct={disp.depositPct} balanceDue={disp.balanceDue} balanceDueDays={disp.balanceDueDays} />
+            </div>
 
             {/* Inquiry */}
             <div style={{ marginTop:16, borderTop:`1px solid ${C.border}`, paddingTop:16 }}>
@@ -12319,6 +12363,12 @@ function VCard({ v, inCart, onAdd, onRemove, onView, isFav, onToggleFav }) {
 
       {/* Details */}
       <div style={{ padding:"14px 16px 16px", display:"flex", flexDirection:"column", flex:1 }}>
+        {v.notice && (
+          <p title={v.notice} style={{ margin:"0 0 8px", fontSize:11.5, fontWeight:800, color:"#92400E", background:"#FFFBEB",
+                                       border:"1px solid #FCD34D", borderRadius:8, padding:"4px 9px", alignSelf:"flex-start" }}>
+            {ico("⚠️ Notice from PLUJ: see the listing")}
+          </p>
+        )}
         <div style={{ display:"flex", justifyContent:"space-between", alignItems:"flex-start", gap:10 }}>
           <h3 style={{ margin:0, fontSize:18, fontWeight:600, lineHeight:1.2, letterSpacing:"-0.01em" }}>
             {v.serviceName || v.name}
@@ -13025,14 +13075,14 @@ const LEGAL_UPDATED = "December 2026";   /* month + year — update when the doc
    true to the full text when either changes. */
 const LEGAL_SUMMARY = {
   "Terms": [
-    "PLUJ is a marketplace. You book independent local pros, and the contract for the service is between you and the pro.",
-    "The price you see is the price you pay. PLUJ's fee is already inside it.",
-    "When you pay through PLUJ, your money goes through Stripe, our payment processor, to the pro's own Stripe account, never to PLUJ. It is paid out in parts, and the last part goes only after the event, when you approve it or 3 days later.",
-    "If a pro cancels a booking you paid through PLUJ, you're owed every dollar back, and at no extra cost PLUJ will work to send you a list of other pros.",
-    "Pros: PLUJ's Stripe costs for your account come out of your payouts: 0.5% + $0.25 a payout, $2 a month with payouts, $7.50 a year for your 1099, $15 a chargeback.",
+    "PLUJ works like a directory. A host (\"you\") finds independent local pros here and books them with PLUJ's tools; the deal for the service is only between you and the pro, and PLUJ is not a party to it.",
+    "The price you see is the price you pay. Any PLUJ fee is already inside it.",
+    "When you pay through PLUJ, you approve each payment yourself: the pro's down payment to secure your date, then the remaining payment when you choose to send it. Each goes through Stripe, our payment processor, straight to the pro's own Stripe account. PLUJ never holds, delays or releases your money.",
+    "If a pro cancels a booking you paid through PLUJ, you get every dollar back from the pro's Stripe account, and PLUJ may send you a list of other pros at no extra cost.",
+    "Pros: Stripe takes its card fee from each payment, and PLUJ its fee only while it is switched on. The rates in effect are shown before you confirm a booking.",
     "Every account belongs to one real person, who uses it themselves. No bots, scripts or AI agents.",
-    "If something goes wrong, press Report a problem before the last part is paid out, and the rest is frozen while we look into it.",
-    "Disagreements go to individual arbitration in Harris County, Texas, unless you opt out within 30 days. Complaints against PLUJ about sexual assault or sexual harassment by PLUJ employees can go to court.",
+    "If something goes wrong, talk to each other first. Hosts and pros are each responsible for telling PLUJ when the other does something wrong and for reviewing each other honestly, so we can act, up to removing them. PLUJ may help, but isn't responsible for settling it, and doesn't hold, freeze or decide payments.",
+    "Disputes with PLUJ go to individual arbitration in Harris County, Texas, unless you opt out within 30 days. Complaints against PLUJ about sexual assault and/or sexual harassment by PLUJ employees can go to court.",
     "The Spanish version is a translation. If it differs from the English, the English controls.",
   ],
   "Privacy": [
@@ -13045,15 +13095,16 @@ const LEGAL_SUMMARY = {
   ],
   "Cancellations and refunds": [
     "A request is free to send and free to cancel until the pro accepts it.",
-    "Cancel a booking you paid through PLUJ more than 7 days before and you get back all you paid, less fees. Closer to the date you get back less, and within 48 hours you can't cancel.",
-    "If the pro cancels, you're owed everything back, fees included, and at no extra cost PLUJ will work to send you a list of other pros.",
-    "If a pro doesn't show up, report it before the last payment is released.",
+    "Each listing shows its cancellation policy (Flexible, Standard, Strict or Non-refundable) and its payment terms. If you cancel, the policy decides how much of what you've paid comes back, less fees; payments you haven't made are never charged. Within 48 hours of the event you can't cancel a paid booking.",
+    "If the pro cancels, you get everything back, fees included, and PLUJ may send you a list of other pros at no extra cost.",
+    "If a pro doesn't show up, contact them. If you can't solve it, report it to PLUJ and leave an honest review. Whether to send any payment you haven't made yet is your decision.",
   ],
   "Marketplace rules": [
     "Tell the truth in everything you post.",
     "Keep your bookings, or cancel early and honestly.",
     "Treat everyone with respect. No harassment, threats or discrimination.",
     "Hold the licenses, permits and insurance your service needs.",
+    "Tell PLUJ when someone does something wrong, and review each other honestly.",
     "Run your own account yourself. No bots, scripts or AI agents.",
   ],
 };
@@ -13076,7 +13127,7 @@ export const LEGAL_CONSPICUOUS = new Set([
 
 const INFO_CONTENT = {
   "About": [
-    ["What PLUJ is", "PLUJ is an event marketplace that connects people planning events with local vendors — food, music, production and decor, and logistics — in one place."],
+    ["What PLUJ is", "PLUJ is an event marketplace that works like a directory: people planning events find local vendors — food, music, production and decor, and logistics — in one place, and any deal is made directly between the host and the vendor."],
     ["How we review vendors", "Vendors describe their business and confirm that everything they tell us is true when they apply. Our team reviews each application before a listing goes live, and we can remove a listing at any time if standards are not met. Our review is not a guarantee: before you book, read the vendor's reviews and check them yourself."],
     ["Contact", "For questions, use the Help center or contact the vendor directly through their listing."],
   ],
@@ -13093,8 +13144,8 @@ const INFO_CONTENT = {
     ["5. Send your requests", "In the cart press Send booking requests. A request is not a booking yet: each vendor reviews it and accepts or declines. You'll get a notification and an email either way."],
     ["6. Track and change requests", "Open your account (your initials at the top right) and go to My Requests. You can see each request's status, use Edit request to change the date, guests or venue while it's still pending, or cancel it. Cancelling a request that hasn't been accepted is always free."],
     ["7. Talk to your vendors", "Use Messages in your account to ask questions or share details. Conversations stay open until 3 days after the event."],
-    ["8. Paying", "Prices on PLUJ are one price: they already include PLUJ's small service fee (none in your first 3 months), so nothing is added at checkout. When online payment is on for your booking, you'll see Pay in full in My Requests once the vendor confirms. You pay the whole price then, after ticking that you accept the payment terms. It goes through Stripe, our payment processor, to the vendor's own Stripe account, never to PLUJ, and the vendor can't touch it yet: it's locked in their Stripe balance and released in parts, usually 30% a week before the event, 50% the day after, and 20% when you press Release the rest to the vendor (or automatically 3 days after). For vendors new to PLUJ, everything stays locked until after the event. If something goes wrong, press Report a problem before then and everything not yet released is frozen while PLUJ looks into it. If the vendor cancels, you're owed every dollar back, and at no extra cost PLUJ will work to send you a list of other pros. If online payment isn't on for a booking, agree the price, deposit and payment method directly with the vendor. See Cancellations and refunds for what applies."],
-    ["9. After the event", "Leave a review for each vendor. It helps other hosts and helps good vendors get booked. You can choose to show your name or stay a Verified customer."],
+    ["8. Paying", "Prices on PLUJ are one price: they already include any PLUJ service fee, so nothing is added at checkout. Each listing shows its cancellation policy (Flexible, Standard, Strict or Non-refundable) and its payment terms (the down payment and when the remaining payment is due) before you book. When online payment is on for your booking, My Requests shows each payment once the vendor confirms. Send the down payment to secure your date, then the remaining payment when it's due under the vendor's terms: tick that you approve the payment and press Send. Each goes through Stripe, our payment processor, straight to the vendor's own Stripe account, never to PLUJ, and nothing is ever charged without your approval. Your deal is with the vendor, not PLUJ. If something goes wrong, message the vendor; if you can't fix it, press Report a problem and review them honestly, so PLUJ can act on the vendor's account. PLUJ doesn't hold or decide payments. If the vendor cancels, you get every dollar you paid back, refunded from the vendor's Stripe account, and PLUJ may send you a list of other pros at no extra cost. If online payment isn't on for a booking, agree the price, deposit and payment method directly with the vendor; the listing's terms still apply between you. See Cancellations and refunds for what applies."],
+    ["9. After the event", "Leave a review for each vendor. It helps other hosts and helps good vendors get booked. If something went wrong and you couldn't solve it with the vendor, telling PLUJ is your responsibility: press Report a problem and say so honestly in your review, so PLUJ can act, up to removing the vendor. You can choose to show your name or stay a Verified customer."],
     ["Forgot your password?", "Press Log in / Sign up, enter your email and press Forgot password?. Open the newest email, tap the link, type your new password twice and press Save new password. You'll be signed in straight away."],
   ],
   "Vendor guide": [
@@ -13102,13 +13153,13 @@ const INFO_CONTENT = {
     ["1. Create your account", "Press Log in / Sign up, choose Sign up, and pick Vendor. Enter your name, your business name, a short description of your business (at least 40 characters: what you offer, the events you work and how long you've been doing it), your website or social media if you have one, email, password, phone and date of birth. On the next screen answer the human check, accept PLUJ's terms, tick the box confirming your business information is true and that you're responsible for what you post, and press Create vendor account."],
     ["2. Confirm your email", "Open the newest Confirm your email address email, tap the link, and press Confirm my email on the page that opens. The link works once and expires after 10 minutes. You'll land in your vendor dashboard."],
     ["3. Add your business details", "Your dashboard shows a short checklist. The first step is Add business details: business name, a short description of your business, business phone, city and ZIP, and the areas you work in. Then your legal information, which is required: legal business name, business type, EIN, business street address, owners or managing members, and your Texas sales tax details (whether what you sell on PLUJ is taxable, your sales tax permit number if you have one, and your sales tax filings for the past 2 years). PLUJ collects sales tax on taxable sales as a marketplace provider. Until it's complete you can't post a listing and hosts can't see your profile, even after PLUJ approves you. A license or permit number and insurance are optional: add them and once PLUJ checks them, hosts see Licensed and Insured badges on your profile, and a blue ✓ Verified check mark when you have both. Your phone, address, EIN and owners are private — only PLUJ sees them. You can change all of this later under Business profile."],
-    ["4. Create your listings", "A listing is one service hosts can book. A DJ who also rents a photo booth has two listings; a caterer with a taco truck and a dessert truck has two. Go to My listings and press Add listing. For each one set its own name, the category (Rentals can pick as many types as apply, other categories up to 3), a description, a starting price and how long it covers (a 4-hour set, a 24-hour rental, 3 hours of truck service), guest capacity, photos (up to 10, the first is the cover), where you'll travel, and the days and times it's offered. Pricing options can each have their own time, what's included, and anything the host must provide (power, space, parking). Switch on Instant booking for a listing with a fixed price and hosts can book your open dates (3+ days away) on the spot — you're notified straight away. Listings with good photos and a clear description get far more requests."],
+    ["4. Create your listings", "A listing is one service hosts can book. A DJ who also rents a photo booth has two listings; a caterer with a taco truck and a dessert truck has two. Go to My listings and press Add listing. For each one set its own name, the category (Rentals can pick as many types as apply, other categories up to 3), a description, a starting price and how long it covers (a 4-hour set, a 24-hour rental, 3 hours of truck service), guest capacity, photos (up to 10, the first is the cover), where you'll travel, and the days and times it's offered. Pricing options can each have their own time, what's included, and anything the host must provide (power, space, parking). Choose its cancellation policy (Flexible, Standard, Strict or Non-refundable) and its payment terms (a down payment, if you need one, and when the remaining payment is due); hosts see both before they book. Switch on Instant booking for a listing with a fixed price and hosts can book your open dates (3+ days away) on the spot — you're notified straight away. Listings with good photos and a clear description get far more requests."],
     ["5. Approval", "PLUJ reviews your description, business details and listings, usually within 1–2 business days. We may message you to ask for proof that your business is real, such as a website, social media page or license. Your listings stay hidden until you're approved and your legal information is complete, then go live automatically. You'll get a notification in your dashboard and the checklist turns green."],
     ["6. Answer booking requests", "When a host sends a request it appears under Requests and in Notifications, and we email you. Open it to see the date, time, guest count, venue and message. Press Accept booking to confirm or Decline if you can't do it. Please answer quickly — hosts often send requests to several vendors and book whoever confirms first."],
     ["7. Keep your calendar honest", "Use Availability to block dates you're already booked or away. Days none of your listings work are shown there as Off automatically, and you can tap a listing to see just its days. In each listing you can also set how many events you take per day, how many hours you need between events, and how much notice you need. PLUJ won't show you to hosts for times you can't do."],
     ["8. Messages", "Use Messages to answer host questions before and after you accept. Conversations stay open until 3 days after the event."],
-    ["9. Getting paid", "When online payment is on, press Set up payments with Stripe in your dashboard first: you need your own Stripe account (free) before you can confirm paid bookings, and Stripe checks your identity and bank account. When you confirm a booking you enter the total price and tick that you accept the payment terms. The host pays it all upfront into your Stripe balance, where it stays locked (your automatic payouts are off) until PLUJ releases it to your bank: 30% a week before the event, 50% the day after, and 20% when the host approves (or automatically 3 days after). While you're new, more is held until the event is done: 50% on your first PLUJ booking and 30% on your second, and until you have completed 3 bookings the first part is held until the day after the event as a refund reserve. The same reserve applies for 12 months after you cancel a confirmed booking. Stripe's card fees come out under your agreement with Stripe. PLUJ's Stripe costs for your account come out of your payouts too: 0.5% + $0.25 a payout, $2 a month with payouts, $7.50 a year for your 1099 form and $15 a chargeback, and anything a payout can't cover is taken from your next one. After your first 3 months PLUJ's 3% service fee comes out as well. If a host cancels more than 7 days before the event they get their money back less fees and you get nothing; closer to the event you keep part of what is left after fees (30% at more than 5 and up to 7 days, 50% at more than 3 and up to 5 days, 75% from 48 hours up to 3 days), and hosts can't cancel within 48 hours. If you cancel, the host is owed a full refund: it comes from your Stripe balance, you must repay anything already paid out to you, and PLUJ sends the host a list of other vendors. Refunds and card disputes are your responsibility; you answer disputes in your Stripe dashboard. If online payment isn't on, agree the price, deposit and payment method directly with the host, and put your cancellation terms in writing."],
-    ["10. After the event", "Hosts can review you, and you can rate the host from the request. Reviews appear under Reviews."],
+    ["9. Getting paid", "When online payment is on, press Set up payments with Stripe in your dashboard first: you need your own Stripe account (free) before you can confirm paid bookings, and Stripe checks your identity and bank account. In each listing you set your payment terms: a down payment (0 to 100% of the price) if you need one to hold the date or buy materials, and when the remaining payment is due (a number of days before the event, on the event day, or after the event). When you confirm a booking you enter the total price and tick that you accept the payment terms. The host approves and sends each payment straight to your Stripe account, and Stripe pays it out to your bank on its usual schedule; PLUJ never holds, delays or releases it. From each payment Stripe takes its card fee, and PLUJ its vendor fee only while it is switched on; the rates in effect are shown when you confirm. If a host cancels, the cancellation policy you chose for the listing (Flexible, Standard, Strict or Non-refundable) says what share of the price they get back: you keep the rest of the price out of what they've paid, refunds come out less the card fee and PLUJ's fees, and hosts can't cancel within 48 hours. If you cancel, the host gets back everything they paid, fees included, from your Stripe account, and PLUJ may send the host a list of other vendors. Refunds and card disputes are your responsibility; you answer disputes in your Stripe dashboard. If online payment isn't on, agree the price, deposit and payment method directly with the host; your listing's terms apply between you."],
+    ["10. After the event", "Hosts can review you, and you can rate the host from the request: rate every host honestly. If a host does something wrong, such as not paying what your terms require, damaging your equipment or mistreating your staff, tell PLUJ what happened at info@pluj.us. Under the Terms that is your responsibility, as it is the host's when a vendor does something wrong, and it lets PLUJ act, up to removing the host. Reviews appear under Reviews."],
     ["Pausing or leaving", "Under Account settings you can pause your business (your listings come off the marketplace and come back when you log in again) or close your account for good."],
   ],
   "How it works": [
@@ -13129,38 +13180,38 @@ const INFO_CONTENT = {
     ["Eligibility", "You must be at least 18 years old and able to enter into a binding contract. You must provide accurate information about yourself and, if you are a vendor, about your business."],
     ["Your account", "You are responsible for activity on your account and for keeping your password secure. Do not share your account or impersonate anyone else."],
     ["Real people only", "Every account must be opened and used by the real person it belongs to; for a vendor, that is the business owner or someone who works for the business. Bots, scripts, scrapers, automated tools and AI agents may not create accounts, log in, browse or book for someone, send messages or inquiries, make, accept or decline bookings, post listings or reviews, or copy content, photos or contact details from PLUJ. Ordinary help such as a screen reader, voice control, spell-check or translation is fine, but you must read and send every message and booking yourself. We use automated checks to tell people from bots, we limit how much one account can do in a short time, and we may ask you to show you are a person again. We may suspend or remove an account that breaks this rule, with or without notice."],
-    ["Bookings", "PLUJ is a marketplace. Requests sent through PLUJ are not confirmed until the vendor approves them. Contracts for services are between the customer and the vendor."],
+    ["Bookings", "PLUJ is a marketplace that works like a directory. Requests sent through PLUJ are not confirmed until the vendor approves them. Every booking, and every contract for services, is between the host and the vendor alone: PLUJ is not a party to it and does not perform, guarantee or enforce it."],
     ["Enforcement — suspension and removal", "If you do not follow these Terms, the Marketplace Rules, or applicable law, we may limit, suspend, block, or permanently remove your account and any listings, with or without notice. This includes fraud or misrepresentation, fake or misleading listings or reviews, harassment or discrimination, unsafe or illegal activity, repeated failure to honor confirmed bookings, or attempts to take payment or users off-platform to avoid our rules."],
-    ["What PLUJ is", "PLUJ connects you with local vendors and makes booking them simpler and faster. We are a venue for finding and booking independent vendors. We are not an event planner, a caterer, a venue operator, a staffing agency, an equipment supplier, or a party to any booking. We do not provide, perform, supervise, direct, inspect or control any service listed on the platform. Every contract for services is formed directly between the customer and the vendor."],
+    ["What PLUJ is", "PLUJ works like a directory for events: it helps hosts find independent local vendors who meet their needs, and gives hosts and vendors tools to message, book and pay each other. We are not an event planner, a caterer, a venue operator, a staffing agency, an equipment supplier, or a party to any booking. We do not provide, perform, supervise, direct, inspect or control any service listed on the platform, and we do not guarantee or enforce any agreement between users. Every contract for services, including its price, payment terms and cancellation policy, is formed directly between the host and the vendor."],
     ["Vendors are independent businesses", "Vendors are independent contractors. They are not employees, agents, partners, joint venturers or representatives of PLUJ, and nothing on the platform creates such a relationship. Vendors control their own pricing, staff, equipment, methods and schedules."],
     ["What our review does and does not mean", "We review vendor applications before a listing goes live. That review is limited to the information the vendor supplies about themselves. It is not an inspection, a background check, a criminal or credit check, a quality assessment, an endorsement, a recommendation, or a guarantee of any kind. Separately, a vendor can ask us to check a license or permit number and their insurance. A Licensed, DSHS permit or TABC permit badge means we looked that number up with the office that issued it and found it valid on the day we checked; we record the expiry date that office shows or, where it shows none, the date by which we will check it again, and the badge comes off automatically on that date. An Insured badge means we confirmed with the vendor's insurer that the policy was in force on the day we checked; we record the policy's expiry date, and the badge comes off automatically when that date passes. The blue Verified check mark means both kinds of check were done and neither has expired, and it comes off automatically as soon as either badge does. A badge records what we saw on the day we checked. It does not mean the license covers the service you are booking, that the insurance covers your event or is enough for it, or that either is still in force on your event date, and a vendor without a badge is not necessarily unlicensed or uninsured. Apart from these badge checks, we do not independently verify what a vendor tells us. You remain solely responsible for satisfying yourself that a vendor is suitable, qualified, licensed and insured for your event."],
     ["Moderation is a right, not a promise", "We may, at our sole discretion and without notice or liability, decline an application, remove a listing, and suspend or permanently remove any vendor or customer. We may do so for poor reviews, complaints from other users, conduct we consider unsafe or dishonest, breach of these Terms or the Marketplace Rules, or any other reason. Nothing in this section obliges us to monitor the platform, investigate any report, act on any complaint, or remove any account, and we are not liable for acting or for declining to act. We do not promise that any particular vendor or customer has been reviewed, is currently in good standing, or will be removed if others complain about them."],
-    ["You accept the risks of events", "Events carry inherent risks, including risks from food and beverages, alcohol, cooking and heating equipment, electrical and audio equipment, staging, decorations, structures, vehicles, crowds, venues and premises, and the acts and omissions of vendors, their staff and other people. You knowingly and voluntarily assume all such risks, whether or not foreseeable, arising out of any booking made through PLUJ or any interaction with another user, in person or otherwise. PLUJ's handling of payments, including scheduling when payments are released, freezing them when a problem is reported and arranging refunds until the event is completed, is administrative only and is done on behalf of the host and the vendor. It does not make PLUJ a party to any booking, a guarantor of any vendor, or responsible for the acts or omissions of any vendor, and the risks above remain yours whether or not you paid through PLUJ."],
+    ["You accept the risks of events", "Events carry inherent risks, including risks from food and beverages, alcohol, cooking and heating equipment, electrical and audio equipment, staging, decorations, structures, vehicles, crowds, venues and premises, and the acts and omissions of vendors, their staff and other people. You knowingly and voluntarily assume all such risks, whether or not foreseeable, arising out of any booking made through PLUJ or any interaction with another user, in person or otherwise. PLUJ provides the screens through which hosts approve payments, and the Payment Processor carries them out; PLUJ does not hold, schedule, delay, freeze or release booking money, and arranging a refund under the Cancellations and refunds page is administrative only and is done on the vendor's behalf. It does not make PLUJ a party to any booking, a guarantor of any vendor, or responsible for the acts or omissions of any vendor, and the risks above remain yours whether or not you paid through PLUJ."],
     ["Release", "To the maximum extent permitted by law, you release and forever discharge PLUJ and its owners, officers, employees, contractors and suppliers from any and all claims, demands, damages, losses, injuries, liabilities and causes of action, known or unknown, arising out of or relating to: any vendor or the services they provide or fail to provide; any customer or their conduct; any interaction, communication, meeting or event involving other users; the accuracy of any listing, price, photograph, description or availability; and any dispute between users. You, as host or vendor, expressly waive any and all rights and benefits conferred by California Civil Code Section 1542, and any similar, comparable, or equivalent statute, rule, or principle of common law of Texas, the United States, or any other jurisdiction, to the fullest extent permitted by law, with respect to any unknown or unsuspected claims arising out of or relating to the subject matter of this Agreement."],
     ["No warranty", "The platform is provided as is and as available. To the maximum extent permitted by law, PLUJ disclaims all warranties of any kind, whether express, implied, statutory or otherwise, including any implied warranties of merchantability, fitness for a particular purpose, title, quiet enjoyment, accuracy and non-infringement. We do not warrant that the platform will be uninterrupted, timely, secure or error-free, that defects will be corrected, or that any listing, price, availability, review or vendor representation is accurate, complete or reliable. This disclaimer also applies to any help PLUJ gives a host to find replacement vendors, including at short notice, for example when a vendor cancels within 48 to 72 hours of the event: PLUJ gives that help as is, at no extra cost, and does not warrant that any replacement will be found, will be available or will perform."],
     ["Limitation of liability and Liquidated Damages", "To the maximum extent permitted by law, PLUJ and its owners, officers, employees, contractors and suppliers will not be liable for any indirect, incidental, special, consequential, exemplary or punitive damages, or for any loss of profits, revenue, business, opportunity, data, goodwill, or the cost of substitute services, arising out of or relating to the platform, any booking, any vendor or customer, or any event, under any theory of liability including contract, tort, negligence, strict liability, warranty or statute, and whether or not we were advised of the possibility of such damages. To the maximum extent permitted by law, our total aggregate liability for all claims will not exceed the greater of the total service fees you paid to PLUJ in the twelve months before the event giving rise to the claim, the amount you paid through PLUJ for the specific booking giving rise to the claim, or 500 US dollars (the \"Liquidated Damages\"). These limitations apply even if a limited remedy fails of its essential purpose, and they are a fundamental basis of the bargain between us. The foregoing represents a good-faith, reasonable forecast of just compensation for the anticipated harm caused by such breach, based on PLUJ's historical rebooking rates and fixed operational costs, and is not intended as a penalty or forfeiture. Payment of the Liquidated Damages under this Section shall constitute PLUJ's sole and exclusive monetary remedy for any losses claimed by host arising out of its use of the booking platform, and PLUJ waives any right to seek additional actual or consequential damages arising from host's breach of the terms and conditions of utilizing such booking platform."],
     ["Reformation and savings", "If any limitation, disclaimer, release or waiver in these Terms is held unenforceable or overbroad, it will be modified and reformed to the minimum extent necessary to make it enforceable, and will otherwise remain in full force. It will not be struck out entirely, and its partial unenforceability will not affect any other provision. Nothing in these Terms excludes liability that cannot lawfully be excluded, including liability for fraud, gross negligence, willful misconduct, or death or personal injury caused by our negligence, and any such liability is limited to the maximum extent the law allows."],
     ["Vendor obligations and indemnity", "If you list services on PLUJ, you represent and warrant that you hold all licences, permits, certifications and registrations required for your services, including food handling, alcohol service and any venue or occupancy permits, and that you will perform the services safely, lawfully and as described in your listing. You agree to defend, indemnify and hold harmless PLUJ and its owners, officers, employees and suppliers from any claim, demand, investigation, loss, liability, damage, fine or expense, including reasonable legal fees, arising out of or relating to your services, your listings, your conduct, any injury to persons or damage to property connected with your services, your breach of these Terms, or your violation of any law or third-party right. This obligation survives termination of your account."],
     ["Vendors: you are responsible for what you post", "If you are a vendor, you are solely responsible and liable for every listing, photograph, description, price, availability, review response, message and any other content you post, and for the services you provide or fail to provide. Each time you post or update anything, you represent and warrant that all information you give PLUJ or hosts about yourself and your business is true, accurate, current, complete and not misleading; that you are the business or are authorized to act for it; that you actually offer, and are able to deliver, the services you list on the terms you list; and that every photograph shows your own work or work you have the right to use. You must keep this information up to date and correct anything that becomes untrue. You must not use PLUJ to defraud, deceive or scam anyone, including by taking a deposit or payment for services you do not intend to or cannot provide, impersonating another person or business, or posting fake listings. You are liable for any loss, damage or claim caused by information you provide that is false, misleading or inaccurate, and your indemnity in the section above covers it. PLUJ may remove any vendor it believes has provided false information, without notice, and may report suspected fraud to law enforcement and cooperate with any investigation. You confirm this statement separately when you create a vendor account."],
-    ["Payments through PLUJ", "Online payments on PLUJ are processed by Stripe, Inc. and its affiliates (\"Stripe\" or the \"Payment Processor\"). PLUJ is not a payment processor, bank, escrow agent or trustee, and PLUJ holds no host funds. When online payment is enabled for a booking, the host pays the full price upfront when the vendor confirms. The payment is made through the Payment Processor directly to the vendor's own Stripe account: the vendor is the seller and the merchant for every payment, and a payment the host makes through the Payment Processor to the vendor's Stripe account is payment to the vendor. PLUJ does not receive or hold booking money; through the Payment Processor it receives only its own service fees and the Payment Processor costs that vendors repay under Fees below. The vendor's automatic payouts are turned off while they use PLUJ, so the money stays in the vendor's Stripe balance until PLUJ instructs the Payment Processor to transfer it to the vendor's bank on the payout schedule below. Vendors must have their own Stripe account, complete the Payment Processor's identity and bank verification, and accept its services agreement. Each vendor authorizes the Payment Processor to accept payments from hosts on the vendor's behalf, and authorizes PLUJ to manage these payouts, to issue refunds from the vendor's Stripe balance and to recover amounts the vendor owes, as these Terms describe."],
-    ["Payout schedule", "This schedule is part of the agreement between PLUJ, the host and the vendor for every booking paid through PLUJ. The booking money is transferred by the Payment Processor to the vendor's bank in three parts: the first part 7 days before the event starts; the second part at noon the day after the event; and the last part when the host approves the booking in My Requests or, if the host has not reported a problem by then, automatically 3 days after the event ends. The parts are 30%, 50% and 20%. On a vendor's first booking on PLUJ they are 30%, 20% and 50%, and on their second 30%, 40% and 30%. Matched to cancellations: before the event, PLUJ never releases more than the vendor would keep under the Cancellations and refunds page if the host cancelled that day. Refund reserve: until a vendor has 3 fully released bookings on PLUJ, and for 12 months after a vendor cancels a confirmed booking, the first part is held until the day after the event, so a cancellation by the vendor can be refunded in full from the vendor's Stripe balance. When the host pays less than 7 days before the event, a part that is already due is released straight away, subject to the refund reserve. Nothing is released while a problem report or a card dispute on the booking is open. Each booking shows its exact schedule and dates before the host pays and before the vendor confirms."],
-    ["How hosts are protected", "Hosts are protected because money is released to the vendor in parts: if the host reports a problem before a part is released, or the host's bank opens a dispute, PLUJ freezes everything not yet released while it looks into it. This is not escrow. PLUJ is not an escrow agent, trustee, bank or payment processor, and PLUJ holds no host funds: the money is in the vendor's Stripe balance with the Payment Processor, not with PLUJ. Freezing or releasing a payment is administrative and does not make PLUJ responsible for the vendor's services. PLUJ is not responsible for delays or decisions by the Payment Processor, banks or card issuers, or for a vendor's incomplete Stripe account."],
-    ["PLUJ's commitments to hosts", "PLUJ makes these commitments to every host who books and pays through PLUJ, and they are part of this agreement. One price: the total shown before you pay is the amount you are charged for that booking, including PLUJ's service fee, any extras you chose and any sales tax that applies; nothing is added at checkout. Your money waits for the event: it is transferred to the vendor only on the payout schedule above, and the last part only after the event. If the vendor cancels a confirmed booking, you are owed everything you paid, including fees. PLUJ has it refunded to you through the Payment Processor from the vendor's Stripe balance; if any part has already been transferred to the vendor, the vendor must repay it, PLUJ will seek to recover it from the vendor, and that part is refunded to you as it is recovered. At no extra cost to you, PLUJ will work to provide you with a list of vendors who offer the same service, are free on your date and cover your area. If a vendor does not show up or is not what was promised, press Report a problem before the last part is released, and everything not yet released is frozen while we look into it. You can reach real people at PLUJ, in English or Spanish. What these commitments are not: they are not a guarantee of any vendor or their services and they are not insurance; PLUJ does not pay refunds or price differences from its own funds; and while PLUJ will work to provide a list of other vendors, it cannot promise that any is available on your date or at the same price, and it gives that help as described under No warranty."],
-    ["Reporting a problem with a booking", "Until the money is fully released, the host can report a problem, such as a vendor who did not show up, a service that was not what was promised, or suspected fraud. Everything not yet released is then frozen. After considering what both parties tell us, PLUJ may, at its sole discretion, release it to the vendor, refund the host in whole or in part from the vendor's Stripe balance, or keep it frozen while we review. Hosts and vendors agree to cooperate and give us accurate information. PLUJ's decision is final as between PLUJ and the users, does not decide any other claim between them, and PLUJ is not liable for it. PLUJ never repays anything from its own funds. Reports that are knowingly false breach these Terms, and the person who makes one is liable for the loss it causes."],
-    ["Instant booking", "A vendor may switch on instant booking for a listing. A host can then book that listing at its listed price for an open date at least 72 hours away, and the booking is confirmed at once on the vendor's behalf, without the vendor reviewing it. By switching it on, the vendor accepts every booking made this way as confirmed, at that price, under these Terms and the payment and cancellation rules, and agrees to keep their calendar and listing up to date. PLUJ only confirms instantly when the date is one the listing works, has not been blocked by the vendor, still has room, and meets the listing's notice and guest limits; otherwise the booking is sent to the vendor as an ordinary request."],
-    ["Fees", "Service fees: none during an account's first three months on PLUJ. After that, PLUJ's service fee is 3% of each payment to a vendor, deducted from that payment, and the host pays a 1% service fee; each is counted from that person's own sign-up date. One price: every price a host sees on PLUJ already includes the host's service fee, so the amount shown on a listing is the amount charged and nothing is added at checkout. PLUJ's service fees are collected automatically through the Payment Processor when each payment is made, and are not refunded if the payment is refunded or disputed. Payment Processor fees: the Payment Processor's own card processing fees are charged to the vendor's Stripe account under the vendor's agreement with the Payment Processor. In addition, PLUJ recovers from each vendor's payouts what the Payment Processor charges for that vendor's account and payouts, at these rates: 0.5% plus $0.25 of each payout; $2 for each month in which the vendor receives a payout; $7.50 a year for the vendor's 1099 tax form; and $15 for each chargeback, plus any disputed amount already paid out to the vendor. If a payout is too small to cover what the vendor owes, the rest is carried as a balance the vendor owes PLUJ, and PLUJ may set it off against (deduct it from) the vendor's next payouts. Fees that apply are shown before payment. PLUJ reserves the right to change its fees upon written notice to hosts and vendors; such changes do not affect payments already made or the price of a booking already confirmed."],
-    ["Sales tax", "PLUJ is a marketplace provider under Texas law and collects Texas sales and use tax through the platform on taxable sales made through PLUJ. Each vendor must tell PLUJ, in their business details, whether the services and items they sell through PLUJ are subject to Texas sales tax, give their Texas sales tax permit number if they have one, and disclose their sales tax information for the past two years, which PLUJ may verify with the Texas Comptroller. Vendors must keep this information accurate and up to date. A vendor who gives PLUJ incorrect information about whether their sales are subject to sales tax is liable for any tax, penalty and interest that results, must repay PLUJ any amount PLUJ pays because of it, and agrees that PLUJ may recover (claw back) that amount from the vendor's payouts or Stripe balance. The vendor's indemnity in Vendor obligations and indemnity also covers it."],
-    ["Refunds, reversals and chargebacks", "Refunds follow the Cancellations and refunds page, or PLUJ's decision on a reported problem, and are paid from the vendor's Stripe balance. Vendors authorize PLUJ to issue those refunds on their behalf. Refunds, chargebacks, card disputes and any negative balance on a vendor's Stripe account are between the host, the vendor, Stripe and the card issuer; PLUJ is not a party to them, is not responsible for any amount owed under them, and never pays a refund, chargeback or Stripe fee from its own funds. The vendor is responsible for refunds and chargebacks on their bookings, including after money has been released, and answers disputes in their own Stripe dashboard. The host authorizes the full charge when paying, agrees to report any problem on PLUJ before contacting their bank, and is responsible for any loss caused by a chargeback or claim they make that is false or made for a service they received. PLUJ keeps a record of each party's acceptance of these terms and may provide it as evidence in a dispute."],
-    ["Insurance is between you and the other party", "PLUJ does not provide, arrange, broker, recommend or procure insurance of any kind, and nothing on the platform, including PLUJ's commitments to hosts, is an offer of insurance or a promise that PLUJ will pay any amount from its own funds. Vendors are solely responsible for deciding what insurance their business needs and for obtaining it, including any coverage a customer asks them to carry. Customers are solely responsible for deciding whether to obtain their own event or cancellation insurance. Any insurance requirement agreed between a customer and a vendor is a term of their own contract, not of these Terms, and PLUJ is not responsible for verifying that any policy exists, is in force, or covers any particular loss."],
+    ["Payments through PLUJ", "Online payments on PLUJ are processed by Stripe, Inc. and its affiliates (\"Stripe\" or the \"Payment Processor\"). PLUJ is not a payment processor, money transmitter, bank, escrow agent or trustee, and PLUJ does not receive, hold, delay, freeze or release booking money. Each listing states the vendor's payment terms: the down payment, if any, that the vendor requires to secure the date, as a percentage of the price, and when the remaining payment is due. When online payment is enabled for a booking, the host is charged only when the host approves a payment on PLUJ: the down payment after the vendor confirms, and the remaining payment when the host chooses to send it. Each payment is made through the Payment Processor directly to the vendor's own Stripe account: the vendor is the seller and the merchant for every payment, and a payment the host makes through the Payment Processor to the vendor's Stripe account is payment to the vendor. The Payment Processor pays it out to the vendor's bank on its own schedule under the vendor's agreement with it; PLUJ does not control payouts. Through the Payment Processor, PLUJ receives only its own service fees, while they are switched on. Whether and when to send a payment that is due is the host's decision under the host's contract with the vendor; if a host does not pay what the vendor's terms require, that is a matter between the host and the vendor. Vendors must have their own Stripe account, complete the Payment Processor's identity and bank verification, and accept its services agreement. As part of being a member of PLUJ's Marketplace, vendors authorize the Payment Processor to accept payments from hosts on their behalf, and authorize PLUJ to process, on their behalf, the refunds their own cancellation policy requires from their Stripe account, as the Cancellations and refunds page describes."],
+    ["When payments are made", "This section describes how PLUJ's payment tools apply a booking's payment terms. The payment terms are part of the contract between the host and the vendor, and PLUJ is not a party to that contract. A booking's payment terms are the ones its listing showed when the booking was made, and they are recorded with the booking. The down payment is due when the vendor confirms, and the booking is secured when the host sends it; a listing with no down payment is secured when the vendor confirms. The remaining payment is due when the listing says: a set number of days before the event, on the event day, or after the event. The platform may send the host reminders, but each payment is made only when the host approves it, and nothing is charged automatically. Each booking shows its payment terms and amounts before the vendor confirms and before the host pays."],
+    ["Hosts approve their own payments", "Hosts decide when each payment is made: nothing is charged without the host's approval, and the host sees the vendor's payment terms and cancellation policy before booking. PLUJ is not an escrow agent, trustee, bank, money transmitter or payment processor. PLUJ holds no host funds and does not hold, delay, freeze or release payments, including when a problem is reported or a card dispute is opened. Money a host has paid is in the vendor's Stripe account with the Payment Processor, not with PLUJ. PLUJ is not responsible for delays or decisions by the Payment Processor, banks or card issuers, or for a vendor's incomplete Stripe account."],
+    ["Booking and payment tools for hosts", "This section describes how PLUJ's booking and payment tools work for hosts. It is not a promise by PLUJ about any booking, and PLUJ is not a party to the deal between the host and the vendor. One price: the total shown before you pay is the amount you are charged for that payment, including any PLUJ service fee, any extras you chose and any sales tax that applies; nothing is added at checkout. You approve every payment: nothing is charged without your approval, and each payment goes straight to the vendor through the Payment Processor. If the vendor cancels a confirmed booking, you get back everything you paid, including fees: the vendor owes you what you paid them, refunded through the Payment Processor from the vendor's Stripe account on the vendor's behalf, and PLUJ returns its service fees; payments you have not made are never charged. If the vendor's Stripe account cannot cover the refund at that moment, the vendor still owes it to you. PLUJ may also, at no extra cost and at its discretion, send you a list of vendors who offer the same service, are free on your date and cover your area. If a vendor does not show up or is not what was promised, tell PLUJ and review the vendor, as Disputes between users describes. None of this is a guarantee of any vendor or their services, and it is not insurance; PLUJ does not pay refunds or price differences from its own funds, does not promise that any other vendor is available on your date or at the same price, and gives any help as described under No warranty."],
+    ["Reporting a problem with a booking", "Hosts and vendors are each responsible for telling PLUJ when the other does something wrong, as Disputes between users describes. A host can use Report a problem on a booking once the vendor has confirmed it, for example for a vendor who did not show up, a service that was not what was promised, or suspected fraud, and the vendor is told about the report. Hosts and vendors can also write to info@pluj.us. A report does not hold, freeze or reverse any payment. PLUJ does not decide disputes between hosts and vendors and does not order refunds; whether to send a payment that has not been made yet is the host's decision under the host's contract with the vendor. PLUJ may review reports and, where it considers a complaint credible, may take corrective action under Moderation is a right, not a promise, such as a warning, a notice to hosts on a vendor's listings, limits on an account, or suspending or removing the account. Hosts and vendors agree to give us accurate information when we ask. Reports that are knowingly false breach these Terms, and the person who makes one is liable for the loss it causes."],
+    ["Instant booking", "A vendor may switch on instant booking for a listing. A host can then book that listing at its listed price for an open date at least 72 hours away, and the vendor's acceptance is given automatically, at once, without the vendor reviewing the booking. By switching it on, the vendor accepts every booking made this way as confirmed, at that price, under these Terms and the payment and cancellation rules, and agrees to keep their calendar and listing up to date. Instant booking works only when the date is one the listing works, has not been blocked by the vendor, still has room, and meets the listing's notice and guest limits; otherwise the booking is sent to the vendor as an ordinary request. Like every booking, an instant booking is between the host and the vendor."],
+    ["Fees", "Service fees: PLUJ may charge a host service fee, a percentage of each payment added to the host's price, and a vendor service fee, a percentage of each payment deducted from it. Each fee applies only while PLUJ has switched it on, and the rates in effect are shown before the vendor confirms a booking and before the host pays; the rates in effect when a booking is confirmed apply to all its payments. One price: every price a host sees on PLUJ already includes any host service fee, so the amount shown is the amount charged and nothing is added at checkout. PLUJ's service fees are collected automatically through the Payment Processor when each payment is made, and are not refunded if the payment is refunded or disputed, except that when the vendor cancels, the host's refund includes PLUJ's service fees. Payment Processor fees: the Payment Processor's card processing fee on each payment, and any charges for the vendor's Stripe account or payouts, are charged to the vendor's Stripe account under the vendor's agreement with the Payment Processor and are between the vendor and the Payment Processor. PLUJ reserves the right to start charging a fee, or to change its fees, upon written notice to hosts and vendors; such changes do not affect payments already made or bookings already confirmed."],
+    ["Sales tax", "PLUJ is a marketplace provider under Texas law and collects Texas sales and use tax through the platform on taxable sales made through PLUJ. Each vendor must tell PLUJ, in their business details, whether the services and items they sell through PLUJ are subject to Texas sales tax, give their Texas sales tax permit number if they have one, and disclose their sales tax information for the past two years, which PLUJ may verify with the Texas Comptroller. Vendors must keep this information accurate and up to date. A vendor who gives PLUJ incorrect information about whether their sales are subject to sales tax is liable for any tax, penalty and interest that results, must repay PLUJ any amount PLUJ pays because of it, and agrees that PLUJ may recover (claw back) that amount by deducting it from the vendor's next payments through PLUJ. The vendor's indemnity in Vendor obligations and indemnity also covers it."],
+    ["Refunds, reversals and chargebacks", "Refunds follow the Cancellations and refunds page and are paid from the vendor's Stripe account. Vendors listed on our Marketplace authorize PLUJ to process those refunds on their behalf; each refund is the vendor's, not PLUJ's. PLUJ may also process a refund on a vendor's written instruction, or to correct a payment error. Refunds, chargebacks, card disputes and any negative balance on a vendor's Stripe account are between the host, the vendor, Stripe and the card issuer; PLUJ is not a party to them, is not responsible for any amount owed under them, and never pays a refund, chargeback or Stripe fee from its own funds. The vendor is responsible for refunds and chargebacks on their bookings and answers disputes in their own Stripe dashboard. The host authorizes each charge when approving it, agrees to contact the vendor about any problem before contacting their bank, and is responsible for any loss caused by a chargeback or claim they make that is false or made for a service they received. PLUJ keeps a record of each party's acceptance of these terms and of each payment the host approves, and may provide it as evidence in a dispute."],
+    ["Insurance is between you and the other party", "PLUJ does not provide, arrange, broker, recommend or procure insurance of any kind, and nothing on the platform, including the booking and payment tools, is an offer of insurance or a promise that PLUJ will pay any amount from its own funds. Vendors are solely responsible for deciding what insurance their business needs and for obtaining it, including any coverage a customer asks them to carry. Customers are solely responsible for deciding whether to obtain their own event or cancellation insurance. Any insurance requirement agreed between a customer and a vendor is a term of their own contract, not of these Terms, and PLUJ is not responsible for verifying that any policy exists, is in force, or covers any particular loss."],
     ["Customer indemnity", "You agree to defend, indemnify and hold harmless PLUJ from any claim arising out of your use of the platform, the content you post, your conduct at or in connection with an event, your breach of these Terms, or your violation of any law or third-party right."],
     ["Content posted by users", "Listings, photographs, descriptions, reviews and messages are created by users, not by PLUJ. We do not adopt, endorse or verify them, and we are not responsible for them. We may remove content at our discretion but are under no obligation to monitor it."],
     ["Your content and event media", "The agreement between the host and the vendor governs how photos and videos taken at their event may be used, including on social media. Any photo, video or other media you post on PLUJ remains yours, but by posting it you grant PLUJ a non-exclusive, royalty-free, worldwide licence to host, store, display, reproduce, resize and adapt it, and to re-use it on the PLUJ website and app and in PLUJ's marketing of the platform. This licence lasts indefinitely: if you remove the media or close your account, PLUJ stops new uses of it but does not have to withdraw marketing material already published. You confirm that you have the right to grant this licence, including the consent of anyone who can be recognized in the media."],
     ["Hosts: check vendors before you book", "PLUJ does not and cannot control what vendors write or post, whether it is true, or whether a vendor will perform as promised, and our review of vendor applications is limited as described above. Before you book or pay any vendor, you are solely responsible for your own due diligence, including reading the vendor's listing and reviews carefully, asking questions through Messages, checking their website, social media and, where relevant, their licenses, permits and insurance, and getting the price, deposit, cancellation terms and what is included in writing. Reviews are the opinions of other users, and PLUJ does not verify them. Deciding to book and pay a vendor is your decision alone, made at your own risk. To the maximum extent permitted by law, PLUJ is not liable for any loss caused by a vendor's misrepresentation, fraud, non-performance, late or poor performance, or conduct, and the release and limitation of liability above apply. If something seems wrong, do not pay, and report the vendor to us. You confirm this statement separately when you create a host account."],
-    ["Disputes between users", "Disagreements about services, quality, timing, damage or payment are between the customer and the vendor. PLUJ is not a party and has no obligation to intervene, mediate, refund or compensate, though we may assist and may act against accounts that breach the Marketplace Rules."],
-    ["Talk to us first", "Before starting arbitration or any legal proceeding, you agree to contact us and provide 30 days notice of your specific complaints and claims. The parties shall make good faith efforts to negotiate and resolve the dispute during this period. Most problems are settled this way."],
-    ["Binding arbitration", "If a dispute is not resolved within 30 days, you and PLUJ agree it will be resolved by binding individual arbitration administered by the American Arbitration Association under its Consumer Arbitration Rules, rather than in court, and each of you waives the right to a jury trial. The arbitrator, and not a court, decides any question about the interpretation, scope, applicability or enforceability of this arbitration agreement, except that a court decides whether the class action waiver and the mass arbitration section are enforceable. The mandatory venue for Arbitration is in Harris County, Texas. Either party may instead bring a qualifying individual claim in small claims court. PLUJ and a vendor may each also seek injunctive relief in court to protect intellectual property. Apart from small claims court, that injunctive relief and the section on sexual assault and sexual harassment claims, no claim may be brought in court. You may opt out of arbitration within 30 days of first accepting these Terms by emailing us your name, your account email, and a statement that you decline arbitration. Opting out does not affect anything else in these Terms."],
-    ["Mass arbitration", "If 25 or more demands for arbitration that raise similar claims against PLUJ, or by PLUJ, are filed by or with the help of the same or coordinated law firms or organizations within 180 days of one another (a \"Mass Filing\"), they are handled this way. The demands are grouped, in the order they were filed, in batches of up to 50, with one arbitrator for each batch. The first batch is arbitrated first; the other demands are held, and no filing or administrative fees are due on them, while it proceeds. After the first batch is decided, the parties will mediate the remaining demands in good faith, and any that are not resolved are arbitrated in further batches of up to 50 at a time. The time limit for bringing a held claim is paused while it is held. A court may enforce this section and decide any disagreement about whether a demand is part of a Mass Filing. If this section is unenforceable for a Mass Filing, those demands proceed individually, not as a class, in the state or federal courts in Harris County, Texas."],
-    ["Sexual assault and sexual harassment claims", "Nothing in these Terms requires you to arbitrate a claim of sexual assault or sexual harassment, or to bring it on your own rather than together with others. If your complaint or claim against PLUJ relates to sexual assault or sexual harassment with PLUJ employees, you may choose to bring it in court instead of arbitration, as the Ending Forced Arbitration of Sexual Assault and Sexual Harassment Act of 2021 allows. The choice is yours alone, and PLUJ will not require you to keep the claim or its outcome confidential as a condition of settling it."],
+    ["Disputes between users", "Disagreements about services, quality, timing, damage or payment are between the host and the vendor, as is any deal they make; PLUJ is not a party to it. Hosts and vendors should first try to resolve disagreements together. If a host or a vendor does something wrong, the other is responsible for telling PLUJ what happened, using Report a problem on the booking or writing to info@pluj.us, and for leaving an honest review or rating of them, so that PLUJ can take corrective action under Moderation is a right, not a promise, which may include a warning, a notice to hosts, limits on their account, or removing them from PLUJ. Either of you may also ask PLUJ for help, and PLUJ may help at its discretion, but PLUJ is not responsible for helping, intervening, mediating, refunding or compensating. Telling PLUJ is not a condition for bringing a claim against the other user; see Talk to us first."],
+    ["Talk to us first", "Before starting arbitration or any legal proceeding against PLUJ, you agree to contact us at info@pluj.us and provide 30 days notice of your specific complaints and claims. The parties shall make good faith efforts to negotiate and resolve the dispute during this period. Most problems are settled this way. This section does not apply to a dispute between a host and a vendor: you do not need to contact PLUJ before bringing a claim against another user. We ask, but do not require, that you let us know at info@pluj.us before or when you file a claim against another user about a booking made through PLUJ."],
+    ["Binding arbitration", "If a dispute is not resolved within 30 days, you and PLUJ agree it will be resolved by binding individual arbitration administered by the American Arbitration Association under its Consumer Arbitration Rules, rather than in court. You and the Vendor each waive the right to a trial by jury. The arbitrator, and not a court, decides any question about the interpretation, scope, applicability or enforceability of this arbitration agreement, including whether class action claims may be arbitrated. The mandatory venue for Arbitration is in Harris County, Texas. Either party may instead bring a qualifying individual claim in small claims court. PLUJ and a vendor may each also seek injunctive relief in court to protect intellectual property. Apart from small claims court, claims for injunctive relief and sexual assault and/or sexual harassment claims, no claim may be brought in court. You may opt out of arbitration within 30 days of first accepting these Terms by emailing us your name, your account email, and a statement that you decline arbitration. Opting out does not affect anything else in these Terms."],
+    ["Mass arbitration", "If 25 or more demands for arbitration that raise similar claims against PLUJ, or by PLUJ, are filed by or with the help of the same or coordinated law firms or organizations within 180 days of one another (a \"Mass Filing\"), they are handled under the terms of this section. The demands are grouped, in the order they were filed, in batches of up to 50, with one arbitrator for each batch. The first batch is arbitrated first; the other demands are held, and no filing or administrative fees are due on them, while it proceeds. After the first batch is decided, the parties will mediate the remaining demands in good faith, and any that are not resolved are arbitrated in further batches of up to 50 at a time. The time limit for bringing a held claim is paused while it is held. A court may enforce this section and decide any disagreement about whether a demand is part of a Mass Filing. If this section is unenforceable for a Mass Filing, those demands proceed individually, not as a class, in the state or federal courts in Harris County, Texas."],
+    ["Sexual assault and sexual harassment claims", "Nothing in these Terms requires you to arbitrate a claim of sexual assault or sexual harassment, or to bring it on your own rather than together with others. If your complaint or claim against PLUJ relates to sexual assault or sexual harassment with PLUJ employees, you may choose to bring it in court according to applicable law. The choice is yours alone, and PLUJ will not require you to keep the claim or its outcome confidential as a condition of settling it."],
     ["No class actions", "Claims must be brought individually. You and PLUJ each waive any right to bring or take part in a class, collective, consolidated or representative action or arbitration, whether as a named party, a class member or a private attorney general, except as the section on sexual assault and sexual harassment claims allows. The arbitrator may decide only individual claims, may not consolidate or join the claims of more than one person, may not preside over any form of class, collective, consolidated or representative proceeding, and may award relief, including declaratory or injunctive relief, only in favor of the individual party seeking it and only to the extent needed to provide relief on that party's individual claim. If this waiver is unenforceable for a particular claim, the arbitration agreement does not apply to that claim, which must proceed in the state or federal courts in Harris County, Texas, and only after the individual claims in arbitration have been decided."],
     ["Time limit on claims", "To the maximum extent permitted by law, any claim arising out of or relating to the platform must be filed within two years after it arises, or it is permanently barred."],
     ["Governing law and venue", "These Terms are governed by the laws of the State of Texas, without regard to its conflict of law rules. Subject to the arbitration section, the state and federal courts in Harris County, Texas have exclusive jurisdiction, and both parties consent to that jurisdiction and venue."],
@@ -13179,7 +13230,7 @@ const INFO_CONTENT = {
     ["Verification documents", "Documents submitted during vendor verification are stored for review and are not shown publicly on listings."],
     ["Your choices", "You can edit your profile and listing information at any time."],
     ["Deleting your account", "You can permanently delete your account and its data at any time from your account menu, under Profile then Account settings. You do not need to contact us. Deletion removes your profile, listings, bookings, messages and reviews, except the records described in How long we keep things, and cannot be undone. If you only want to pause, deactivate instead — in the same place: your listings come down and bookings stop, but nothing is erased."],
-    ["How long we keep things", "We keep your account data until you delete it. When you delete your account, we keep only the records a business must keep under the Texas Tax Code, such as payment and transaction records, and a record of your acceptance of our Terms. We keep transaction records for 4 years after the transaction and the record of your acceptance for 4 years after your account is deleted, the default retention period for these records and the time limit for contract disputes, and then delete them."],
+    ["How long we keep things", "We keep your account data until you delete it. When you delete your account, we keep only the records a business must keep under the Texas Tax Code, such as payment and transaction records, and a record of your acceptance of our Terms. We keep transaction records for 4 years after the transaction and the record of your acceptance for 4 years after your account is deleted, the default retention period for these records and the time limit for contract disputes, and then delete them. We also keep reports of a problem with a booking, and any notice or other action PLUJ took on a vendor's account because of them, for 4 years after the report or action, even if the booking or an account is deleted."],
     ["Cookies and browser storage", "PLUJ stores your sign-in session, your cart, your saved vendors and your display preferences, including your language, in your browser. These are needed for the site to work. PLUJ uses no advertising cookies, no third-party trackers and no ad pixels. Clearing your browser storage signs you out and empties your cart."],
     ["Who processes data for us", "We use Supabase for our database and sign-in, Vercel for hosting, and Resend for sending email. Where online payment is enabled, Stripe processes payments and receives the information needed to do so, and Stripe verifies vendors' identity and bank details so they can be paid. Each handles data on our behalf under its own terms. We do not process your personal data for purposes of targeted advertising, the sale of personal data, or profiling in furtherance of a decision made by the company concerning you (the consumer) that results in the provision or denial by the company of service or activities identified under the Texas Data Privacy and Security Act (hereinafter, the \"Act\")."],
     ["Staff access", "Our administrators can access account records and, where necessary to investigate a report or a dispute, the messages exchanged between users on the platform. We access messages only when there is a specific reason to."],
@@ -13189,16 +13240,16 @@ const INFO_CONTENT = {
     ["If there is a breach", "If a security incident affects your personal information we will notify you, and any regulator required by law, as promptly as we reasonably can."],
   ],
   "Cancellations and refunds": [
-    ["What applies today", "Booking requests are free to send and free to cancel. When online payment is enabled for a booking, your booking screen shows the payment schedule; otherwise money changes hands directly between you and the vendor. The terms below govern payments made through PLUJ."],
-    ["How payment works", "You pay the full price when the vendor confirms, to secure your date. It goes through Stripe, our payment processor, into the vendor's own Stripe account, not to PLUJ, and stays locked there until it is released to the vendor in parts: usually 30% seven days before the event, 50% the day after, and the last 20% when you approve it in My Requests, or automatically 3 days after the event if you haven't reported a problem. Until a vendor has completed 3 bookings on PLUJ, nothing is released before the day after the event, so a cancellation by the vendor can always be refunded in full. Your booking shows the exact schedule, and the payout schedule in the Terms is part of your agreement."],
+    ["What applies today", "Booking requests are free to send and free to cancel. When online payment is enabled for a booking, your booking screen shows the vendor's payment terms and each payment; otherwise money changes hands directly between you and the vendor. The terms below govern payments made through PLUJ."],
+    ["How payment works", "Each listing shows the vendor's payment terms before you book: the down payment, if any, that secures your date, and when the remaining payment is due (a set number of days before the event, on the event day, or after the event). They are recorded with your booking. You are charged only when you approve a payment in My Requests: the down payment once the vendor confirms, and the remaining payment when you choose to send it. Each payment goes through Stripe, our payment processor, straight to the vendor's own Stripe account, not to PLUJ, and Stripe pays it out to the vendor on its own schedule. PLUJ never holds, delays, freezes or releases your money, and nothing is charged automatically. Sending the remaining payment when it is due under the vendor's terms is part of your agreement with the vendor."],
     ["Before a vendor accepts", "A request that has not been accepted is not a booking. You can withdraw it at any time at no cost, and nothing is charged."],
-    ["What a refund applies to", "A refund applies to what you have paid so far. When a booking is cancelled, payments that weren't due yet are cancelled and never charged."],
-    ["If you cancel a confirmed booking", "When online payment is enabled, PLUJ keeps its service fees and Stripe keeps its card processing fee. The remainder is refunded to you according to the following schedule: 100% if cancelled more than 7 days before the event start time (the vendor receives nothing); 70% if cancelled more than 5 days and up to 7 days before; 50% if cancelled more than 3 days and up to 5 days before; 25% if cancelled at least 48 hours and up to 3 days before. A paid booking cannot be cancelled by the host within 48 hours of the event. Refunds are paid through the Payment Processor from the vendor's Stripe balance. When online payment is not enabled, PLUJ takes and holds no money for the booking: you can cancel it on PLUJ, and any deposit, refund or charge for cancelling is between you and the vendor, under the terms you agreed with them in writing. The terms for your booking are shown before you pay and are recorded with the booking, so a vendor changing their policy later cannot change yours."],
-    ["What less fees means", "The card processing fee charged by Stripe and PLUJ's service fees are not returned when you cancel. They are charged when the payment is taken and are not recoverable afterwards. A refund described as full means the amount you paid less those fees."],
-    ["If the vendor cancels", "You are owed everything you paid, including all fees, whatever the timing. PLUJ has it refunded to you through the Payment Processor from the vendor's Stripe balance; if any part has already been transferred to the vendor, the vendor must repay it, PLUJ will seek to recover it from the vendor, and that part is refunded to you as it is recovered. At no extra cost to you, PLUJ will work to provide you with a list of vendors who offer the same service, are free on your date and cover your area. See PLUJ's commitments to hosts in the Terms. When online payment is not enabled, the vendor must return anything you paid them directly."],
-    ["Changing a confirmed booking", "Changing the date, guest count or location needs the vendor to approve it, and re-opens the request until they do. If they decline, the original booking stands and the schedule above continues to apply. Changes are not accepted within 48 hours of the event."],
-    ["If a vendor does not turn up, or something is wrong", "Press Report a problem on the booking in My Requests before the money is fully released (up to 3 days after the event). Everything not yet released is frozen while we look into it with both parties, and PLUJ may refund you in full or in part from the vendor's Stripe balance. After everything has been released, message the vendor and contact us within 7 days and we will help, but PLUJ does not refund money from its own funds. PLUJ does not perform the services and is not the vendor, but no-shows and misrepresentation are grounds for removal from the marketplace."],
-    ["Before you contact your bank", "Contact the vendor and us first. A chargeback takes months to resolve, and we can usually help settle it faster. A chargeback is between you, your card issuer, the vendor and Stripe, and raising one does not remove your obligations under these terms."],
+    ["What a refund applies to", "A refund applies to what you have paid so far. When a booking is cancelled, payments you had not made yet are cancelled and never charged."],
+    ["If you cancel a confirmed booking", "Each listing has a cancellation policy chosen by the vendor from the four below. It is shown on the listing and before you book or pay, and it is recorded with your booking, so a vendor changing their policy later cannot change yours. When online payment is enabled, the policy says what share of the booking price you get back if you cancel. The vendor keeps the rest of the price out of what you have paid, and anything you have paid beyond that is refunded to you, less the card processing fee charged by Stripe and PLUJ's service fees on what you paid. Payments you have not made are never charged through PLUJ. Flexible: 100% if cancelled more than 3 days before the event start time; 50% if cancelled at least 48 hours and up to 3 days before. Standard: 100% if cancelled more than 7 days before; 70% if cancelled more than 5 days and up to 7 days before; 50% if cancelled more than 3 days and up to 5 days before; 25% if cancelled at least 48 hours and up to 3 days before. Strict: 50% if cancelled more than 30 days before; nothing if cancelled 30 days or less before. Non-refundable: nothing once the booking is confirmed. A paid booking cannot be cancelled by the host within 48 hours of the event. Refunds are paid through the Payment Processor from the vendor's Stripe account. When online payment is not enabled, PLUJ takes and holds no money for the booking: you can cancel it on PLUJ, the same policy applies between you and the vendor, and any refund or charge under it is settled directly between you and the vendor."],
+    ["What less fees means", "The card processing fee charged by Stripe and PLUJ's service fees on what you paid are not returned when you cancel. They are charged when each payment is made and are not recoverable afterwards. A refund described as full means the amount you paid less those fees."],
+    ["If the vendor cancels", "You get back everything you paid, including all fees, whatever the timing: the vendor owes you what you paid them, and PLUJ returns its service fees. If you paid through PLUJ, the vendor's refund is made through the Payment Processor from the vendor's Stripe account, on the vendor's behalf, and payments you had not made are never charged. If the vendor's Stripe account cannot cover the refund at that moment, the vendor still owes it to you. PLUJ may also, at no extra cost and at its discretion, send you a list of vendors who offer the same service, are free on your date and cover your area. See Booking and payment tools for hosts in the Terms. When online payment is not enabled, the vendor must return everything you paid them directly."],
+    ["Changing a confirmed booking", "Changing the date, guest count or location needs the vendor to approve it, and re-opens the request until they do. If they decline, the original booking stands and its payment terms continue to apply. Changes are not accepted within 48 hours of the event."],
+    ["If a vendor does not turn up, or something is wrong", "Message the vendor first and try to resolve it together. If you can't, tell PLUJ what happened, as the Terms ask of every host and vendor: press Report a problem on the booking in My Requests, or email info@pluj.us, and leave an honest review of the vendor. That is how PLUJ learns about problems and can take corrective action on the vendor's account, for example a warning, a notice to hosts or removing the vendor from PLUJ. PLUJ may help at its discretion, but it is not responsible for resolving the problem, does not hold, freeze or reverse payments, and does not decide disputes between you and the vendor. Whether to send a payment you have not made yet is your decision under your agreement with the vendor. PLUJ does not refund money from its own funds. PLUJ does not perform the services and is not the vendor, but no-shows and misrepresentation are grounds for removal from the marketplace."],
+    ["Before you contact your bank", "Contact the vendor first. You may also let us know. A chargeback takes months to resolve. A chargeback is between you, your card issuer, the vendor and Stripe, and raising one does not remove your obligations under these terms."],
   ],
 
   "Marketplace rules": [
@@ -13210,9 +13261,107 @@ const INFO_CONTENT = {
     ["Real people, not bots", "Hosts and pros are real people who run their own accounts. No bots, scripts, scrapers or AI agents acting for you, and no copying listings, photos or contact details off PLUJ."],
     ["No scams or fraud", "Never take a deposit or payment for a service you don't intend to or can't deliver, impersonate another person or business, post fake listings, or pressure hosts to pay in ways meant to get around PLUJ's rules. Suspected fraud leads to immediate removal and may be reported to law enforcement."],
     ["Hosts: check before you book", "Read each vendor's reviews and listing, ask questions in Messages, and get the price, deposit and cancellation terms in writing before you pay. PLUJ reviews vendor applications but can't guarantee any vendor, and booking a vendor is your decision."],
-    ["Consequences", "Violation of these rules may result in actions including, but not limited to, chargebacks, account suspension, and/or account termination, as solely determined by PLUJ. Serious violations may be reported to the relevant authorities."],
+    ["Report problems and review each other", "If a host or a vendor does something wrong, the other is responsible for telling PLUJ what happened, through Report a problem or info@pluj.us, and for leaving an honest review or rating. The deal is between host and vendor, not PLUJ; your reports let PLUJ warn, limit or remove people who break these rules."],
+    ["Consequences", "Violation of these rules may result in corrective action, including, but not limited to, a warning, a notice shown to hosts, limits on your account, account suspension, and/or account termination, as solely determined by PLUJ. Serious violations may be reported to the relevant authorities."],
   ],
 };
+
+/* Cancellation policies a vendor picks from, per listing (20 Dec 2026: one
+   schedule did not fit venues booked a year ahead). The database applies the
+   same numbers in cancel_refund_percent() and copies the policy onto each
+   booking when it is made, so a later change never touches existing
+   bookings. Keep the three in step with the Cancellations and refunds page. */
+export const CANCEL_POLICIES = {
+  flexible:      { name: "Flexible",       rule: "Full refund more than 3 days before the event; 50% from 48 hours to 3 days before." },
+  standard:      { name: "Standard",       rule: "Full refund more than 7 days before the event; 70% more than 5 and up to 7 days; 50% more than 3 and up to 5 days; 25% from 48 hours to 3 days." },
+  strict:        { name: "Strict",         rule: "50% back more than 30 days before the event; nothing within 30 days." },
+  nonrefundable: { name: "Non-refundable", rule: "Nothing back once the booking is confirmed." },
+};
+export const CANCEL_POLICY_IDS = ["flexible", "standard", "strict", "nonrefundable"];
+export const cancelPolicyOf = (id) => CANCEL_POLICIES[id] || CANCEL_POLICIES.standard;
+
+/* Payment terms a vendor sets per listing (21 Dec 2026): a down payment
+   (0–100% of the price) to secure the date, and when the remaining payment is due. The
+   database copies them onto each booking when it is made. The host approves
+   and sends each payment; PLUJ never holds it. */
+export const BALANCE_DUE_IDS = ["days_before", "event_day", "after_event"];
+export function paymentTermsOf(o) {
+  const d = Number(o && o.deposit_percent);
+  const days = parseInt(o && o.balance_due_days, 10);
+  return {
+    depositPct: Number.isFinite(d) && d >= 0 && d <= 100 ? Math.round(d) : 30,
+    balanceDue: BALANCE_DUE_IDS.includes(o && o.balance_due) ? o.balance_due : "days_before",
+    balanceDueDays: days >= 1 && days <= 365 ? days : 7,
+  };
+}
+function paymentTermsRow(svc) {
+  const t = paymentTermsOf(svc);
+  return { deposit_percent: t.depositPct, balance_due: t.balanceDue, balance_due_days: t.balanceDueDays };
+}
+export function restDueText(balanceDue, days) {
+  if (balanceDue === "after_event") return "after the event";
+  if (balanceDue === "event_day") return "on the event day";
+  const n = parseInt(days, 10) || 7;
+  return n === 1 ? "1 day before the event" : `${n} days before the event`;
+}
+export function paymentTermsText(depositPct, balanceDue, days) {
+  const pct = Number(depositPct);
+  if (pct >= 100) return "The full price is paid upfront to secure your date.";
+  if (!(pct > 0)) return `No down payment. The full price is due ${restDueText(balanceDue, days)}.`;
+  return `${pct}% down payment to secure your date; the remaining payment is due ${restDueText(balanceDue, days)}.`;
+}
+
+/* The vendor's payment terms, as hosts see them before booking. */
+export function PaymentTermsNote({ depositPct, balanceDue, balanceDueDays }) {
+  return (
+    <div style={{ background:"#F9FAFB", border:`1px solid ${C.border}`, borderRadius:10, padding:"9px 12px" }}>
+      <p style={{ margin:0, fontSize:11.5, fontWeight:800, color:C.black }}>Payment terms</p>
+      <p style={{ margin:"2px 0 0", fontSize:11, color:C.midGray, lineHeight:1.5 }}>
+        {paymentTermsText(depositPct, balanceDue, balanceDueDays)}
+      </p>
+      <p style={{ margin:"3px 0 0", fontSize:10.5, color:C.lightGray, lineHeight:1.5 }}>
+        {paymentsOn()
+          ? "You approve and send each payment yourself. It goes through Stripe straight to the vendor; PLUJ never holds it."
+          : "These are the vendor's terms. PLUJ doesn't take payments yet, so you pay the vendor directly."}
+      </p>
+    </div>
+  );
+}
+
+/* A note from PLUJ staff about a vendor (for example while a complaint is
+   reviewed), shown to hosts before they book. Counsel, 21 Dec 2026: act
+   promptly on credible complaints and make the action visible to hosts. */
+export function StaffNotice({ notice, style }) {
+  if (!notice) return null;
+  return (
+    <div role="note" style={{ background:"#FFFBEB", border:"1px solid #FCD34D", borderRadius:10, padding:"9px 12px", ...style }}>
+      <p style={{ margin:0, fontSize:11.5, fontWeight:800, color:"#92400E" }}>{ico("⚠️ Notice from PLUJ")}</p>
+      <p data-no-translate="" style={{ margin:"2px 0 0", fontSize:11.5, color:"#78350F", lineHeight:1.5 }}>{notice}</p>
+    </div>
+  );
+}
+
+/* The policy as hosts see it: on the listing, in the request and on the
+   cancel screen. */
+export function CancelPolicyNote({ policy, compact = false }) {
+  const pol = cancelPolicyOf(policy);
+  return (
+    <div style={{ background:"#F9FAFB", border:`1px solid ${C.border}`, borderRadius:10, padding: compact ? "7px 10px" : "9px 12px" }}>
+      <p style={{ margin:0, fontSize:11.5, fontWeight:800, color:C.black }}>
+        Cancellation policy: {pol.name}
+      </p>
+      <p style={{ margin:"2px 0 0", fontSize:11, color:C.midGray, lineHeight:1.5 }}>{pol.rule}</p>
+      {!compact && (
+        <p style={{ margin:"3px 0 0", fontSize:10.5, color:C.lightGray, lineHeight:1.5 }}>
+          If you cancel, the vendor keeps the share of the price the policy doesn't refund, out of what you've paid;
+          anything you've paid beyond that comes back, less the card fee and PLUJ's fees. Payments you haven't made are
+          never charged. Paid bookings can't be cancelled within 48 hours. If the vendor cancels, you get back everything
+          you paid.
+        </p>
+      )}
+    </div>
+  );
+}
 
 /* The four documents people agree to, in the order they are shown and
    printed. Counsel (Dec 2026): the Cancellations and refunds page belongs in
@@ -13287,13 +13436,13 @@ export async function downloadLegalPdf(docs, lang) {
    earlier one (counsel asked what the material changes were; this is the
    list). Keep it in step with the documents when the version changes. */
 const TERMS_CHANGES = [
-  "PLUJ is named as a Texas limited liability company, and Stripe as our Payment Processor. PLUJ never holds hosts' money.",
-  "If a pro cancels, you're owed everything you paid, and at no extra cost PLUJ will work to send you a list of other pros. There is no longer a one-business-day promise.",
-  "Refunds when a host cancels a paid booking: 100% more than 7 days before the event, 70% more than 5 and up to 7 days, 50% more than 3 and up to 5 days, 25% from 48 hours up to 3 days. The late-cancellation fee for bookings paid outside PLUJ is gone.",
-  "Pros: PLUJ's Stripe costs for your account come out of your payouts, Texas sales tax details are now required, and PLUJ may re-use photos posted on PLUJ.",
-  "Disputes: 30 days' notice of your specific complaint first, arbitration in Harris County, Texas, rules for mass arbitration, and claims within two years.",
+  "You approve every payment: the pro's down payment to secure your date, then the remaining payment when you choose to send it. Each goes straight to the pro through Stripe; PLUJ never holds, delays, freezes or releases money.",
+  "If a pro cancels, you get back everything you paid, fees included, from the pro's Stripe account. PLUJ may also send you a list of other pros at no extra cost.",
+  "Each listing now shows the pro's payment terms (the down payment and when the remaining payment is due) and its own cancellation policy: Flexible, Standard, Strict or Non-refundable. Both are shown before you book and saved with your booking.",
+  "PLUJ works like a directory: the deal is only between host and pro, who are each responsible for telling PLUJ when the other does something wrong and for reviewing each other. Report a problem doesn't freeze payments, and PLUJ doesn't decide disputes. PLUJ's fees apply only while switched on, after written notice.",
+  "Disputes: 30 days' notice first only for claims against PLUJ, not between hosts and pros; arbitration in Harris County, Texas; clearer wording on mass arbitration, injunctive relief and sexual assault and/or harassment claims; claims within two years.",
   "The liability limit is set as liquidated damages, and the most important sections are now in bold.",
-  "Privacy: we keep tax and acceptance records for 4 years, and we try to follow Texas privacy law without being bound by it.",
+  "Privacy: we keep tax, acceptance and problem-report records for 4 years, and we try to follow Texas privacy law without being bound by it.",
   "If the Spanish translation differs from the English, the English controls.",
 ];
 
@@ -13405,9 +13554,9 @@ export function TermsUpdateScreen({ version, onAccepted, onLogout }) {
             <Link doc="Cancellations and refunds" label="Cancellations and refunds" /> and <Link doc="Marketplace rules" label="Marketplace Rules" />.
           </Box>
           <Box on={okCancel} set={setOkCancel} title="I accept the Cancellations and refunds policy">
-            For bookings paid through PLUJ: fees are kept and the rest is refunded on a sliding scale, 100% more than 7 days
-            before the event down to 25% from 48 hours to 3 days before, and paid bookings can't be cancelled within 48 hours.
-            If a pro cancels, the host is owed everything back.
+            Each listing has a cancellation policy chosen by the pro (Flexible, Standard, Strict or Non-refundable), shown
+            before you book and saved with the booking. Fees are kept, paid bookings can't be cancelled within 48 hours, and
+            if a pro cancels, the host gets everything back.
           </Box>
         </div>
         {err && <p role="alert" style={{ margin:"10px 0 0", fontSize:12.5, color:"#B91C1C", fontWeight:700 }}><Ico n="alert" /> {err}</p>}
@@ -13459,7 +13608,8 @@ export function LegalPdfLinks({ docs, compact = false }) {
 /* ══════════════════════════════════════════════════════════════════════════
    PAYMENTS: what hosts and vendors see on a booking
    ══════════════════════════════════════════════════════════════════════════ */
-const PAY_KIND = { retainer: "First release", event_day: "Second release", final: "Final release" };
+const PAY_KIND = { deposit: "Down payment", balance: "Remaining payment",
+                   retainer: "First part", event_day: "Second part", final: "Final part" };   // the last three: before 21 Dec 2026
 const PROBLEM_KINDS = [
   ["no_show",          "The vendor didn't show up"],
   ["not_as_described", "The service wasn't what was promised"],
@@ -13476,46 +13626,74 @@ function fmtHouston(iso, withTime = true) {
   return d.toLocaleString("en-US", { timeZone: "America/Chicago", month: "short", day: "numeric",
     ...(withTime ? { hour: "numeric", minute: "2-digit" } : {}) });
 }
+/* What the host will be charged for a part not paid yet: the part plus its
+   share of PLUJ's host fee at the rate recorded on the booking, shared the
+   same way the server does (prepareCharge in _shared/payments.ts). */
+function dueCentsOf(p, payments, plan) {
+  if (!p || p.status === "paid") return chargedCentsOf(p);
+  const pct = Number(plan && plan.host_fee_pct) || 0;
+  const live = payments.filter(r => r.status !== "cancelled");
+  const base = live.reduce((n, r) => n + (r.amount_cents || 0), 0);
+  const svcTotal = Math.round(base * pct / 100);
+  const others = live.filter(r => r.id !== p.id);
+  const svc = others.every(r => r.status === "paid")
+    ? Math.max(0, svcTotal - others.reduce((n, r) => n + (r.host_service_fee_cents || 0), 0))
+    : Math.round(svcTotal * (p.amount_cents || 0) / (base || 1));
+  return (p.amount_cents || 0) + (p.host_fee_cents || 0) + svc;
+}
 function chargedCentsOf(p) {
   return (p.amount_cents || 0) + (p.host_fee_cents || 0) + (p.host_service_fee_cents || 0);
 }
 
-/* The payment on one booking: pay in full, then see each part released.
-   Renders nothing for bookings without payments. */
+/* The payments on one booking (21 Dec 2026): the host approves and sends
+   the down payment, then the rest when they choose to; each goes through
+   Stripe straight to the vendor. Also the host's "Report a problem", which
+   tells PLUJ and the vendor and freezes nothing. Renders nothing for people
+   with nothing to see. */
 export function BookingPayments({ req, user, onChanged }) {
-  const [info, setInfo]       = useState(null);
+  const [info, setInfo]       = useState(undefined);
   const [busy, setBusy]       = useState("");
   const [err, setErr]         = useState("");
   const [msg, setMsg]         = useState("");
   const [reporting, setRep]   = useState(false);
   const [kind, setKind]       = useState("");
   const [details, setDetails] = useState("");
-  const [agree, setAgree]     = useState(false);
+  const [agree, setAgree]     = useState("");   // the id of the payment the host ticked to approve
 
   const reqId = req && req.id;
   const load = React.useCallback(() => {
     if (!reqId) return;
-    getBookingPaymentInfo(reqId).then(setInfo).catch(() => {});
+    getBookingPaymentInfo(reqId).then(setInfo).catch(() => setInfo(null));
   }, [reqId]);
   useEffect(() => { load(); }, [load]);
-  /* Payments change in the background (scheduler, webhook): refresh now and then. */
+  /* Payments change in the background (webhook, scheduler): refresh now and then. */
   useEffect(() => {
     const t = setInterval(load, 30000);
     return () => clearInterval(t);
   }, [load]);
 
-  if (!info) return null;
-  const { plan, payments, problems } = info;
-  const isHost   = user && user.id === plan.host_id;
-  const isVendor = user && user.id === plan.vendor_id;
-  if (!isHost && !isVendor) return null;
+  if (info === undefined || !user || !req) return null;
+  const plan     = info && info.plan;
+  const payments = info ? info.payments : [];
+  const problems = info ? info.problems : [];
+  const isHost   = plan ? user.id === plan.host_id : user.id === req.userId;
+  const isVendor = plan ? user.id === plan.vendor_id : false;
+  const canReport = isHost && ["confirmed", "accepted", "approved", "completed", "cancelled"].includes(req.status);
+  if (!plan && !canReport) return null;
+  if (plan && !isHost && !isVendor) return null;
 
   const openProblem = problems.find(p => p.status === "open");
+  const deposit     = payments.find(p => p.kind === "deposit");
   const unpaid      = payments.filter(p => p.status === "scheduled" || p.status === "failed");
-  const paid        = payments.some(p => p.status === "paid");
-  const locked      = payments.filter(p => p.status === "paid" && !p.transferred_at);
-  const toPay       = unpaid.reduce((n, p) => n + chargedCentsOf(p), 0);
-  const lockedCents = locked.reduce((n, p) => n + Math.max(0, chargedCentsOf(p) - (p.refunded_cents || 0)), 0);
+  const paidRows    = payments.filter(p => p.status === "paid");
+  const next        = plan && plan.status !== "cancelled"
+    ? unpaid.find(p => p.kind === "deposit" || !deposit || deposit.status === "paid") : null;
+  /* "Due by Dec 3 …" or "Due after the event …": separate sentences, so each
+     has its own Spanish. */
+  const byDate      = () => req.balanceDue !== "after_event" && req.balanceDue !== "event_day";
+  const restWhen    = (p) => req.balanceDue === "after_event" ? "after the event"
+                           : req.balanceDue === "event_day" ? "on the event day"
+                           : fmtHouston(p.due_at, false);
 
   async function run(label, fn) {
     setBusy(label); setErr(""); setMsg("");
@@ -13528,16 +13706,15 @@ export function BookingPayments({ req, user, onChanged }) {
     return true;
   }
 
-  const chip = (() => {
-    if (plan.status === "on_hold") return ["Frozen", "#FEF2F2", "#B91C1C"];
+  const chip = !plan ? null : (() => {
     if (plan.status === "cancelled") {
       if (plan.refund_state === "pending") return ["Cancelled · refund in progress", "#FFFBEB", "#B45309"];
-      if (plan.refund_state === "done")    return ["Cancelled · refunded", "#F3F4F6", C.midGray];
+      if (plan.refund_state === "done")    return ["Cancelled · refund settled", "#F3F4F6", C.midGray];
       return ["Cancelled", "#F3F4F6", C.midGray];
     }
-    if (plan.status === "released") return ["Fully released", C.greenSoft, C.green];
-    if (!paid) return ["Awaiting payment", "#FFF7ED", "#C2410C"];
-    return ["Paid · locked in Stripe", "#EFF6FF", "#1D4ED8"];
+    if (!unpaid.length) return ["Paid in full", C.greenSoft, C.green];
+    if (paidRows.length) return ["Down payment sent", "#EFF6FF", "#1D4ED8"];
+    return [deposit ? "Down payment due" : "Payment due", "#FFF7ED", "#C2410C"];
   })();
 
   const btn = (bg, fg, bd) => ({ padding:"8px 12px", borderRadius:9, fontSize:12, fontWeight:800, cursor:"pointer",
@@ -13546,51 +13723,58 @@ export function BookingPayments({ req, user, onChanged }) {
   return (
     <div onClick={e => e.stopPropagation()}
       style={{ marginTop:10, background:"#fff", border:`1px solid ${C.border}`, borderRadius:12, padding:"10px 12px" }}>
-      <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", gap:8, marginBottom:6 }}>
-        <p style={{ margin:0, fontSize:12, fontWeight:800, color:C.black }}><Ico n="card" /> Payment · {fmtUSD(plan.total_cents)}</p>
-        <span style={{ fontSize:10.5, fontWeight:800, padding:"2px 9px", borderRadius:99, background:chip[1], color:chip[2] }}>
-          {chip[0]}
-        </span>
-      </div>
+      {plan && (
+        <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", gap:8, marginBottom:6 }}>
+          <p style={{ margin:0, fontSize:12, fontWeight:800, color:C.black }}><Ico n="card" /> Payments · {fmtUSD(plan.total_cents)}</p>
+          <span style={{ fontSize:10.5, fontWeight:800, padding:"2px 9px", borderRadius:99, background:chip[1], color:chip[2] }}>
+            {chip[0]}
+          </span>
+        </div>
+      )}
 
-      {/* Host: pay the full price, after accepting the terms */}
-      {isHost && unpaid.length > 0 && plan.status === "active" && (
+      {/* Host: approve and send the next payment */}
+      {isHost && next && (
         <div style={{ background:"#FFF7ED", border:"1px solid #FED7AA", borderRadius:10, padding:"9px 11px", marginBottom:8 }}>
-          <p style={{ margin:0, fontSize:12, fontWeight:700, color:C.black, lineHeight:1.5 }}>
-            Pay {fmtUSD(toPay)} in full to secure your date. It goes through Stripe, our payment processor, to the vendor's
-            own Stripe account, never to PLUJ. It's released to them in parts, and the last part only when you approve it
-            after the event.
+          <p style={{ margin:0, fontSize:12.5, fontWeight:800, color:C.black }}>
+            {next.kind === "deposit"
+              ? `Down payment: ${fmtUSD(dueCentsOf(next, payments, plan))} (${Number(next.percent)}%)`
+              : `Remaining payment: ${fmtUSD(dueCentsOf(next, payments, plan))}`}
+          </p>
+          <p style={{ margin:"2px 0 0", fontSize:11.5, color:C.black, lineHeight:1.5 }}>
+            {next.kind === "deposit"
+              ? "Send it to secure your date."
+              : byDate(next) ? `Due by ${restWhen(next)} under the vendor's terms. Send it when you approve it.`
+                             : `Due ${restWhen(next)} under the vendor's terms. Send it when you approve it.`}
+            {" "}It goes through Stripe, our payment processor, straight to the vendor's own Stripe account. PLUJ never holds it.
           </p>
           <label style={{ display:"flex", gap:8, alignItems:"flex-start", marginTop:7, fontSize:11.5, color:C.black, lineHeight:1.5, cursor:"pointer" }}>
-            <input type="checkbox" checked={agree} onChange={e => setAgree(e.target.checked)} style={{ marginTop:2 }} />
+            <input type="checkbox" checked={agree === next.id} onChange={e => setAgree(e.target.checked ? next.id : "")} style={{ marginTop:2 }} />
             <span>
-              I authorize this charge of the full amount now. I agree to PLUJ's Terms and the Cancellations and refunds
-              policy, including how the money is released. I will report any problem on PLUJ before contacting my bank, and
-              I understand I am responsible for any chargeback or claim I make that is false.
+              I approve sending {fmtUSD(dueCentsOf(next, payments, plan))} to the vendor now, under their terms for this booking. I agree
+              to PLUJ's Terms and the Cancellations and refunds policy. If something goes wrong I will contact the vendor
+              first, and I am responsible for any chargeback or claim I make that is false.
             </span>
           </label>
-          <button className="btn" disabled={!!busy || !agree} style={{ ...btn(C.orange, "#fff"), marginTop:8, opacity: agree ? 1 : 0.55 }}
-            onClick={() => run("pay", () => paymentsCall("pay", { booking_id: plan.booking_id, accept_terms: true, lang: getLang() }))}>
-            {busy === "pay" ? "Opening…" : `Pay ${fmtUSD(toPay)} in full`}
+          <button className="btn" disabled={!!busy || agree !== next.id}
+            style={{ ...btn(C.orange, "#fff"), marginTop:8, opacity: agree === next.id ? 1 : 0.55 }}
+            onClick={() => run("pay", () => paymentsCall("pay", { booking_id: plan.booking_id, payment_id: next.id, accept_terms: true, lang: getLang() }))}>
+            {busy === "pay" ? "Opening…" : `Send ${fmtUSD(dueCentsOf(next, payments, plan))} to the vendor`}
           </button>
         </div>
       )}
 
-      {/* The three parts and when each is released */}
-      {payments.map(p => {
-        const amount = isHost ? chargedCentsOf(p) : p.amount_cents;
+      {/* Each payment and where it stands */}
+      {plan && payments.map(p => {
+        const amount = isHost ? dueCentsOf(p, payments, plan) : p.amount_cents;
         let state;
-        if (p.status === "cancelled") state = "Cancelled";
-        else if (p.status !== "paid") state = "Not paid yet · released " + fmtHouston(p.due_at, false);
-        else if (p.transferred_at) state = "Released to the vendor " + fmtHouston(p.transferred_at, false);
-        else if (plan.status === "on_hold") state = "Locked · frozen";
-        else if (p.kind === "final" && !plan.host_approved_at)
-          state = `Locked · released when ${isHost ? "you approve it" : "the host approves it"}, or ${fmtHouston(p.due_at, false)}`;
-        else state = "Locked · released " + fmtHouston(p.due_at);
+        if (p.status === "cancelled") state = "Cancelled · never charged";
+        else if (p.status === "paid") state = "Sent to the vendor " + fmtHouston(p.paid_at || p.updated_at, false);
+        else if (p.kind === "deposit") state = isHost ? "Due now · you approve it" : "Due now · the host approves it";
+        else state = `Due ${byDate(p) ? "by " + restWhen(p) : restWhen(p)} · ${isHost ? "you approve it" : "the host approves it"}`;
         return (
           <div key={p.id} style={{ display:"flex", alignItems:"center", gap:8, padding:"6px 0", borderTop:`1px solid ${C.border}` }}>
             <div style={{ flex:1, minWidth:0 }}>
-              <p style={{ margin:0, fontSize:12, fontWeight:700, color:C.black }}>{PAY_KIND[p.kind]} · {Number(p.percent)}%</p>
+              <p style={{ margin:0, fontSize:12, fontWeight:700, color:C.black }}>{PAY_KIND[p.kind] || p.kind} · {Number(p.percent)}%</p>
               <p style={{ margin:"1px 0 0", fontSize:11, color:C.midGray }}>
                 {state}{p.refunded_cents > 0 ? ` · ${fmtUSD(p.refunded_cents)} refunded` : ""}
               </p>
@@ -13601,54 +13785,41 @@ export function BookingPayments({ req, user, onChanged }) {
       })}
 
       {/* What happens to the money, in plain words */}
-      <p style={{ margin:"8px 0 0", fontSize:11, color:C.midGray, lineHeight:1.55 }}>
-        {plan.status === "cancelled" ? (
-          plan.refund_percent != null
-            ? `This booking was cancelled. ${Number(plan.refund_percent) > 0 ? "Refunds follow PLUJ's cancellation policy." : "Under PLUJ's cancellation policy no refund is due."}`
-            : "This booking was cancelled."
-        ) : plan.status === "released" ? (
-          isHost ? "All the money has been released to the vendor. If something went wrong, message the vendor first, then contact PLUJ."
-                 : "All the money has been released to your bank."
-        ) : openProblem ? (
-          isHost ? `You reported a problem on ${fmtHouston(openProblem.created_at, false)}. Everything not yet released (${fmtUSD(lockedCents)}) is frozen while PLUJ looks into it.`
-                 : "The host reported a problem. Everything not yet released to you is frozen while PLUJ looks into it, and we may message you for details."
-        ) : plan.status === "on_hold" ? (
-          "Releases are frozen" + (plan.hold_reason ? ` (${plan.hold_reason.toLowerCase()}).` : ".")
-        ) : !paid ? (
-          isHost ? "Nothing is released to the vendor until you've paid, and then only in parts."
-                 : "Waiting for the host to pay in full. You'll be notified when they do."
-        ) : isHost ? (
-          `${fmtUSD(lockedCents)} is still locked. If something goes wrong, press Report a problem before it's released and it stays frozen.`
-        ) : (
-          "The host paid in full. It's locked in your Stripe balance and released to your bank on the dates above, less Stripe's fees, PLUJ's Stripe costs for your account and any PLUJ service fee."
-        )}
-      </p>
-
-      {/* Host: release the rest, or report a problem */}
-      {isHost && !reporting && paid && locked.length > 0 && plan.status !== "cancelled" && (
-        <div style={{ display:"flex", gap:6, flexWrap:"wrap", marginTop:8 }}>
-          {plan.status === "active" && !plan.host_approved_at && !openProblem && (
-            <button className="btn" disabled={!!busy} style={btn(C.green, "#fff")}
-              onClick={() => {
-                if (!window.confirm(`Release the remaining ${fmtUSD(lockedCents)} to the vendor now?\n\nOnly do this once you're happy with the service. It can't be undone.`)) return;
-                run("rel", () => paymentsRpc("approve_payment_release", { p_booking_id: plan.booking_id }))
-                  .then(ok => ok && setMsg("Released. The vendor gets it within a few minutes."));
-              }}>
-              {busy === "rel" ? "Releasing…" : "Release the rest to the vendor"}
-            </button>
+      {plan && (
+        <p style={{ margin:"8px 0 0", fontSize:11, color:C.midGray, lineHeight:1.55 }}>
+          {plan.status === "cancelled" ? (
+            "This booking was cancelled. Payments that weren't made are never charged; refunds of what was paid follow its cancellation policy."
+          ) : isHost ? (
+            "PLUJ never holds your money: each payment goes straight to the vendor when you approve it."
+          ) : !paidRows.length ? (
+            "Waiting for the host to approve the down payment. You'll be notified when they send it."
+          ) : unpaid.length ? (
+            "The host sent the down payment. They send the remaining payment when they approve it, under your listing's terms. Stripe pays you out on its usual schedule."
+          ) : (
+            "The host has paid in full. Stripe pays it out to your bank on its usual schedule, less Stripe's fee and any PLUJ fee."
           )}
-          {!openProblem && plan.status === "active" && (
+        </p>
+      )}
+
+      {/* Host: report a problem (tells PLUJ and the vendor; freezes nothing) */}
+      {canReport && !reporting && (
+        openProblem ? (
+          <p style={{ margin:"8px 0 0", fontSize:11, color:C.midGray, lineHeight:1.5 }}>
+            You reported a problem on {fmtHouston(openProblem.created_at, false)}. PLUJ is looking at it and may contact you and the vendor.
+          </p>
+        ) : (
+          <div style={{ display:"flex", gap:6, flexWrap:"wrap", marginTop: plan ? 8 : 0 }}>
             <button className="btn" disabled={!!busy} style={btn("#FEF2F2", "#B91C1C", "#FCA5A5")}
               onClick={() => { setRep(true); setErr(""); }}>
               Report a problem
             </button>
-          )}
-        </div>
+          </div>
+        )
       )}
-      {isHost && reporting && (
+      {canReport && reporting && (
         <div style={{ marginTop:8, background:"#FEF2F2", border:"1px solid #FCA5A5", borderRadius:10, padding:"9px 11px" }}>
           <p style={{ margin:"0 0 6px", fontSize:12, fontWeight:800, color:"#991B1B" }}>
-            What went wrong? Everything not yet released is frozen while PLUJ looks into it.
+            What went wrong? PLUJ doesn't hold or decide payments, but we review every report and may act on the vendor's account.
           </p>
           <select value={kind} onChange={e => setKind(e.target.value)}
             style={{ width:"100%", height:36, borderRadius:8, border:`1px solid ${C.border}`, fontSize:12.5, padding:"0 8px", marginBottom:6 }}>
@@ -13662,9 +13833,9 @@ export function BookingPayments({ req, user, onChanged }) {
           <div style={{ display:"flex", gap:6, marginTop:6 }}>
             <button className="btn" disabled={!!busy || !kind || details.trim().length < 10} style={btn("#B91C1C", "#fff")}
               onClick={() => run("rep", () => paymentsRpc("report_booking_problem",
-                { p_booking_id: plan.booking_id, p_kind: kind, p_details: details.trim() }))
+                { p_booking_id: req.id, p_kind: kind, p_details: details.trim() }))
                 .then(ok => { if (ok) { setRep(false); setKind(""); setDetails("");
-                  setMsg("Reported. Everything not yet released is frozen, and PLUJ will contact you."); } })}>
+                  setMsg("Reported. PLUJ will look into it and may contact you and the vendor."); } })}>
               {busy === "rep" ? "Sending…" : "Send report"}
             </button>
             <button className="btn" disabled={!!busy} style={btn("#fff", C.midGray, C.border)}
@@ -13699,20 +13870,19 @@ export function ConfirmPriceField({ req, value, onChange }) {
         style={{ width:"100%", height:38, borderRadius:9, border:`1px solid ${C.border}`, padding:"0 10px",
                  fontSize:14, fontWeight:700, boxSizing:"border-box" }} />
       <p style={{ margin:"3px 0 0", fontSize:10.5, color:C.lightGray, lineHeight:1.5 }}>
-        The host pays it all upfront into your Stripe balance. It's locked there and released to your bank in three parts:
-        a week before the event, the day after, and when the host approves (or 3 days after). While you're new to PLUJ,
-        more is held until after the event.
+        {paymentTermsText(req.depositPct, req.balanceDue, req.balanceDueDays)} The host approves and sends each payment
+        through Stripe straight to your Stripe account. From each one, Stripe takes its card fee (set by Stripe; for US
+        cards usually 2.9% + 30¢){vendorFeePct() > 0 ? ` and PLUJ its ${vendorFeePct()}% vendor fee` : ""}, and you
+        receive the rest. Stripe pays you out on its usual schedule.
       </p>
       <label style={{ display:"flex", gap:8, alignItems:"flex-start", marginTop:6, fontSize:11, color:C.black, lineHeight:1.5, cursor:"pointer" }}>
         <input type="checkbox" checked={ok} style={{ marginTop:2 }}
           onChange={e => { _vendorTermsOk[req.id] = e.target.checked; setOk(e.target.checked); }} />
         <span>
-          I will deliver this booking as described. I agree the host's payment stays locked in my Stripe balance until
-          PLUJ releases it, that PLUJ may refund the host from it under the cancellation policy or a reported problem,
-          and that I alone am responsible for refunds, chargebacks and Stripe's fees on this booking. I agree PLUJ's
-          Stripe costs for my account come out of my payouts (0.5% + $0.25 a payout, $2 a month with payouts, $7.50 a
-          year for my 1099 form, $15 a chargeback plus any disputed amount already paid out to me), and that anything I
-          owe PLUJ may be taken from my next payouts.
+          I will deliver this booking as described, on my payment terms and cancellation policy for it. I authorize PLUJ to
+          refund the host from my Stripe account under that policy (in full if I cancel), and I alone am responsible for
+          refunds, chargebacks and Stripe's fees on this booking. I agree PLUJ's fees in effect when I confirm come out
+          of each payment.
         </span>
       </label>
     </div>
@@ -13737,12 +13907,12 @@ export function VendorPayoutsCard({ user }) {
   const [err, setErr]   = useState("");
   useEffect(() => {
     sb.from("vendor_profiles")
-      .select("stripe_account_id, stripe_details_submitted, stripe_charges_enabled, stripe_payouts_locked, stripe_payouts_enabled")
+      .select("stripe_account_id, stripe_details_submitted, stripe_charges_enabled, stripe_payouts_enabled")
       .eq("id", user.id).single().get().then(({ data }) => setVp(data || {}));
   }, [user.id]);
   if (!paymentsOn() || !vp) return null;
 
-  const ready = !!vp.stripe_charges_enabled && !!vp.stripe_payouts_locked;
+  const ready = !!vp.stripe_charges_enabled;
   const started = !!vp.stripe_account_id;
   async function go(action) {
     setBusy(true); setErr("");
@@ -13759,10 +13929,10 @@ export function VendorPayoutsCard({ user }) {
       </p>
       <p style={{ margin:"4px 0 10px", fontSize:12, color:C.midGray, lineHeight:1.55 }}>
         {ready
-          ? "Hosts pay in full upfront into your own Stripe balance. PLUJ releases it to your bank in parts (usually 30% a week before the event, 50% the day after, 20% when the host approves; until you've completed 3 bookings nothing is released before the event), so your automatic payouts stay off. Refunds and card disputes are handled in your Stripe dashboard."
+          ? "Hosts send each payment straight to your own Stripe account when they approve it: your down payment to secure the date, then the remaining payment. Stripe pays it out to your bank on its usual schedule; PLUJ never holds it. Refunds and card disputes are handled in your Stripe dashboard."
           : started
             ? "Stripe still needs a few details (identity and bank account) before hosts can pay you."
-            : "You need your own Stripe account (free) before you can confirm paid bookings: hosts pay in full upfront into it, and PLUJ releases the money to your bank in parts. Stripe checks your identity and bank account, which also shows hosts you're a real business. It takes about 5 minutes."}
+            : "You need your own Stripe account (free) before you can confirm paid bookings: hosts send their payments straight into it, and Stripe pays you out on its usual schedule. Stripe checks your identity and bank account, which also shows hosts you're a real business. It takes about 5 minutes."}
       </p>
       <button className="btn" disabled={busy} onClick={() => go(ready ? "vendor_dashboard" : "vendor_connect")}
         style={{ padding:"9px 16px", borderRadius:10, border:"none", fontSize:13, fontWeight:800,
@@ -15146,7 +15316,7 @@ export default function PlujApp() {
         const r = pr.booking ? await paymentsCall("checkout_return", { booking_id: pr.booking }) : {};
         setPayBanner(r && r.error
           ? { tone: "warn", text: "We're still confirming your payment with Stripe. It will show in My Requests within a few minutes." }
-          : { tone: "ok", text: "✅ Paid in full. It's locked and released to the vendor in parts; the last part only when you approve it." });
+          : { tone: "ok", text: "✅ Payment sent. It went through Stripe straight to the vendor's own Stripe account." });
         setAccountTab("requests");
         setAccountOpen(true);
       } else if (pr.kind === "stripe") {
@@ -15159,7 +15329,7 @@ export default function PlujApp() {
         }
         const r = await paymentsCall("vendor_refresh");
         setPayBanner(r && r.transfers_enabled
-          ? { tone: "ok", text: "✅ Stripe is set up. Hosts can now pay you in full into your Stripe balance." }
+          ? { tone: "ok", text: "✅ Stripe is set up. Hosts can now send payments straight to your Stripe account." }
           : { tone: "warn", text: "Stripe still needs a few details before hosts can pay you. Open your dashboard and press Finish Stripe setup." });
       }
     })();
@@ -16828,7 +16998,7 @@ export default function PlujApp() {
                     ["Fees", "Added at checkout", "Already in the price"],
                     ["Vendors", "Little or no checking", "Legal details on file, approved by hand"],
                     ["Reviews", "Anyone can post", "Only after a real booking, revealed together"],
-                    ["If a vendor cancels", "Usually up to you to fix", "We work to send you other pros"],
+                    ["If a vendor cancels", "Usually up to you to fix", "You get every dollar back"],
                     ["Language", "English", "English and Spanish"],
                   ].map(([k, a, b]) => (
                     <div className="crow" role="row" key={k}>
@@ -16840,15 +17010,16 @@ export default function PlujApp() {
                 </div>
               </section>
 
-              {/* PLUJ's commitment. Counsel (Dec 2026): it must not read as a
-                  guarantee or insurance, so PLUJ "works to send a list of other
-                  pros at no extra cost", and the money never sits with PLUJ. */}
+              {/* How PLUJ works. Owner, 22 Dec 2026: PLUJ is a directory; the
+                  deal is only between host and pro, who report problems and
+                  review each other so PLUJ can act. Counsel (Dec 2026): nothing
+                  here may read as a guarantee or insurance. */}
               <section className="promise-block" aria-labelledby="promise-h">
-                <p className="kicker">PLUJ's commitment</p>
-                <h2 id="promise-h">If a pro cancels, we work to send you other pros.</h2>
+                <p className="kicker">How PLUJ works</p>
+                <h2 id="promise-h">You find the pro. The deal is between you two.</h2>
                 <div className="promise-cols">
-                  <p>At no extra cost, PLUJ sends you a list of other pros free on your date. Pay through PLUJ and you're owed every dollar you paid, fees included, from the pro's Stripe balance; your money goes to the pro, never to PLUJ, and the last part is only paid out after the event.</p>
-                  <p>It's written into our Terms, not hidden in a help article. And if something goes wrong on the day, you talk to real people at PLUJ, in English or Spanish.</p>
+                  <p>PLUJ works like a directory for events: search, compare and book independent local pros. Each payment goes straight to the pro through Stripe, never to PLUJ, and only when you approve it. If a pro cancels, you get every dollar you paid back, fees included.</p>
+                  <p>Hosts and pros review each other and tell PLUJ when something goes wrong, so we can warn, limit or remove anyone who breaks the rules. It's all in our Terms, not hidden in a help article.</p>
                 </div>
                 <div style={{ display:"flex", gap:12, flexWrap:"wrap", alignItems:"center" }}>
                   <button onClick={() => setInfoPage("Terms")} className="btn promise-link"
@@ -16879,8 +17050,8 @@ export default function PlujApp() {
                 </div>
                 <div>
                   <div className="fact"><b>$0</b><span>to join, list your services and receive requests</span></div>
-                  <div className="fact"><b>0%</b><span>service fee for your first three months</span></div>
-                  <div className="fact"><b>3%</b><span>after that, and only on bookings you actually get</span></div>
+                  <div className="fact"><b>{vendorFeePct()}%</b><span>{vendorFeePct() > 0 ? "PLUJ fee, only on payments you actually receive" : "PLUJ fee today, with written notice before that changes"}</span></div>
+                  <div className="fact"><b>Direct</b><span>hosts pay you straight into your own Stripe account</span></div>
                 </div>
               </section>
             </>

@@ -25,12 +25,14 @@ introduces them, keeps the record, and checks vendors before they are shown.
 
 **Money.** Online payment is **built and switched off** until Stripe approves
 the account (`platform_settings.payments_enabled = false`). While it is off,
-hosts pay vendors directly, as at launch. When it is on: the host pays the
-whole price once the vendor confirms; it sits in the vendor's Stripe balance
-and is released in parts (usually 30% a week before, 50% the day after, 20%
-when the host releases it or 3 days later; new vendors get everything after
-the event). See `STRIPE-SWITCH-ON-RUNBOOK.md`. Nothing in this document turns
-it on.
+hosts pay vendors directly, as at launch. When it is on (since counsel's
+second review, 21 Dec 2026): each listing sets a down payment (0–100%) and
+when the rest is due; the host is charged only when they approve a payment,
+and each goes through Stripe straight to the vendor's own Stripe account,
+which Stripe pays out on its own schedule. PLUJ never holds, freezes,
+schedules or releases booking money. PLUJ's host fee and vendor fee each have
+an on/off switch and a percentage in Admin → Payments (both off to start).
+See `STRIPE-SWITCH-ON-RUNBOOK.md`. Nothing in this document turns it on.
 
 ## 2. Who uses it
 
@@ -117,8 +119,9 @@ night by `sql/tests/selftest.sql`.
 ### Listings and price
 
 9. **One price.** The price a host sees is what they pay. When payments are on,
-   PLUJ's host fee (0% for a host's first 3 months, then 1%) is already inside
-   it; nothing is added at checkout.
+   PLUJ's host fee (only while switched on in Admin → Payments) is already
+   inside it; nothing is added at checkout. The rates in effect when a booking
+   is confirmed apply to all its payments.
 10. **The price on a booking is the price on the listing** — the chosen option
     plus every extra ticked — resolved by the database from the listing itself.
     A host cannot send a price; a vendor editing their listing later cannot
@@ -150,11 +153,12 @@ night by `sql/tests/selftest.sql`.
 18. **An unanswered request does not stay open forever.** At 80% of the host's
     chosen window both sides are warned; at 100% it closes. Anything still
     pending 24 hours before the event is cancelled automatically.
-19. **If a vendor cancels a confirmed booking, PLUJ works to send the host a
-    list of other approved vendors, at no extra cost.** Every admin is notified
-    with an internal target date (not a promise to the host). *(PLUJ's
-    commitments to hosts, in the Terms; reworded on counsel's advice, Dec 2026,
-    so it does not read as a guarantee or insurance.)*
+19. **If a vendor cancels a confirmed booking, PLUJ may send the host a list
+    of other approved vendors, at no extra cost.** Every admin is notified
+    with an internal target date (not a promise to the host). *(Booking and
+    payment tools for hosts, in the Terms. Owner, 22 Dec 2026: PLUJ works like
+    a directory and promises nothing about a booking; the deal is only between
+    host and vendor, who each report problems and review each other.)*
 20. **Build my event** covers Wedding Events (bridal showers, engagement
     parties, rehearsal dinners — everything around a wedding except the wedding
     itself), alongside the other occasions. Each step opens at its top; the
@@ -258,8 +262,9 @@ Naming these stops them being re-proposed as oversights:
 - **Take payment — yet.** Built, off until Stripe approves.
 - **Guarantee vendors.** Applications are reviewed and badges are checked on a
   date; neither is a guarantee. The Terms say exactly what each badge means.
-- **Arbitrate disputes** beyond freezing unreleased money when a problem is
-  reported (once payments are on).
+- **Arbitrate disputes** or hold money. A problem report tells PLUJ and the
+  vendor and freezes nothing; PLUJ may act on the vendor's account (a staff
+  notice hosts see before booking, suspension or removal).
 - **Operate outside Houston.** Other markets exist in the database and are off.
 - **Offer a mobile app.** Web only, built to work at phone width.
 
@@ -301,9 +306,22 @@ wrong, and it is worth knowing which before you "fix" it.
 - **Conspicuous sections** (bold, boxed, heading in capitals): risks, release,
   no warranty, liability limit, both indemnities, host due diligence
   (`LEGAL_CONSPICUOUS`).
-- **Refunds when a host cancels a paid booking**: 100% more than 7 days
-  before, 70% more than 5 and up to 7, 50% more than 3 and up to 5, 25% from 48
-  hours up to 3 days. No late-cancellation fee. **[DB]**
+- **Cancellation policies, chosen by the vendor per listing** and copied onto
+  each booking when it is made (`cancel_refund_percent`): Flexible (100% more
+  than 3 days before, 50% from 48 hours to 3 days), Standard (100% more than 7
+  days, 70% more than 5 to 7, 50% more than 3 to 5, 25% from 48 hours to 3
+  days), Strict (50% more than 30 days, nothing within 30), Non-refundable.
+  Shown on the listing before booking. With payment off, the same policy
+  applies between host and vendor. No late-cancellation fee. **[DB]**
+- **The host approves every payment**: the listing's down payment to secure
+  the date, then the rest when the host sends it (due a set number of days
+  before, on the event day, or after the event, as the listing says). The
+  terms are copied onto each booking when it is made. PLUJ only reminds; it
+  never holds, freezes or releases money. A vendor's cancellation refunds
+  everything the host paid, PLUJ's fees included, from the vendor's Stripe
+  account; payments not yet made are never charged. **[DB]**
+- **Staff notice**: PLUJ staff can put a short note on a vendor, shown on
+  their listings and cards before a host books. **[DB]**
 - **Badges expire**: license, DSHS and TABC checks record a "valid until" date;
   the badge, and the blue Verified mark, come off on that date. **[DB]**
 - **Texas sales tax**: vendors declare whether their sales are taxable, their
